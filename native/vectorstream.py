@@ -20,15 +20,20 @@ import numpy as np
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QPolygonF
 
-#: 每块取多少个要素。太大会让单次 chunk 卡住工作线程，太小会放大固定开销。
-STREAM_CHUNK_FEATURES = 4096
+#: 每块取多少个要素。太大会让单次 chunk 卡住工作线程，也会把一帧的峰值内存抬高
+#: （四个 OSM 图层实测：4096 → 1024 峰值少 40MB 上下）；太小会放大固定开销。
+STREAM_CHUNK_FEATURES = 1024
 #: 点图层的批次可以更大：没有路径构建，只有坐标投影 + 像素桶去重。
 POINT_BATCH_FEATURES = 65536
 
 
 def paint_stream_layer(p, snap: dict, view: tuple, scale: float, mpp: float,
-                       cancelled=None, on_progress=None) -> None:
+                       cancelled=None, on_progress=None, xf=None) -> None:
     """把一个图层的可见要素分块画进当前 painter。
+
+    `xf` 只给 GPU 后端用：painter 保持单位矩阵，路径在 Python 侧映射成
+    设备坐标再画（GL 顶点是 float32，承受不了 1e8 量级的世界坐标）。
+    CPU 光栅传 None，行为不变。
 
     `snap` 由 `MapView._make_snapshot()` 生成，有两种来源：
     · 源文件图层：`provider` + `bbox`，渲染线程自己按 bbox 读窗口；
@@ -49,7 +54,8 @@ def paint_stream_layer(p, snap: dict, view: tuple, scale: float, mpp: float,
             except Exception:
                 return
             try:
-                _paint_point_batches(p, batches, snap, view, scale, cancelled, on_progress)
+                _paint_point_batches(p, batches, snap, view, scale, cancelled,
+                                     on_progress, xf)
             except Exception:
                 return
             finally:
@@ -66,7 +72,7 @@ def paint_stream_layer(p, snap: dict, view: tuple, scale: float, mpp: float,
             _paint_point_batches(
                 p, (geoms[idx[i:i + POINT_BATCH_FEATURES]]
                     for i in range(0, len(idx), POINT_BATCH_FEATURES)),
-                snap, view, scale, cancelled, on_progress)
+                snap, view, scale, cancelled, on_progress, xf)
         return
 
     tol = float(snap.get("tol") or 0.0)
@@ -88,7 +94,7 @@ def paint_stream_layer(p, snap: dict, view: tuple, scale: float, mpp: float,
                     return
                 if geoms is None or len(geoms) == 0:
                     continue
-                _paint_chunk(p, geoms, snap, view, scale, mpp, tol)
+                _paint_chunk(p, geoms, snap, view, scale, mpp, tol, xf)
                 if on_progress is not None:
                     try:
                         on_progress()
@@ -117,7 +123,7 @@ def paint_stream_layer(p, snap: dict, view: tuple, scale: float, mpp: float,
         chunk_idx = idx[start:start + STREAM_CHUNK_FEATURES]
         if len(chunk_idx) == 0:
             continue
-        _paint_chunk(p, geoms[chunk_idx], snap, view, scale, mpp, tol)
+        _paint_chunk(p, geoms[chunk_idx], snap, view, scale, mpp, tol, xf)
         # 让主线程拿到「画到这里」的图层图。是否真的发出去由调用方按时间节流，
         # 这里只负责在块边界通知；一帧内不会把整层路径攒起来。
         if on_progress is not None:
@@ -128,7 +134,7 @@ def paint_stream_layer(p, snap: dict, view: tuple, scale: float, mpp: float,
 
 
 def _paint_point_batches(p, batches, snap: dict, view: tuple, scale: float,
-                         cancelled=None, on_progress=None) -> None:
+                         cancelled=None, on_progress=None, xf=None) -> None:
     """高密度点：按屏幕像素桶去重后一次 drawPoints。
 
     逐点 `drawEllipse` 在 500 万点时会到几十秒；这里把世界坐标量化到
@@ -200,7 +206,7 @@ def _paint_point_batches(p, batches, snap: dict, view: tuple, scale: float,
             poly = QPolygonF([QPointF(float(qx[i]) / scale, float(qy[i]) / scale)
                               for i in sel])
             if not poly.isEmpty():
-                p.drawPoints(poly)
+                p.drawPoints(poly if xf is None else xf.map(poly))
         if on_progress is not None:
             try:
                 on_progress()
@@ -209,7 +215,7 @@ def _paint_point_batches(p, batches, snap: dict, view: tuple, scale: float,
 
 
 def _paint_chunk(p, chunk, snap: dict, view: tuple, scale: float, mpp: float,
-                 tol: float) -> None:
+                 tol: float, xf=None) -> None:
     """画一块要素：分类 → 亚像素降点 → 简化 → 建路径 → 交给 `_paint_layer`。"""
     if chunk is None or len(chunk) == 0:
         return
@@ -252,7 +258,7 @@ def _paint_chunk(p, chunk, snap: dict, view: tuple, scale: float, mpp: float,
             dots = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(xs, ys)])
             work = chunk[~small]
             if len(work) == 0:
-                _paint_layer(p, _style(snap, dots=dots), view, scale, mpp)
+                _paint_layer(p, _style(snap, dots=dots), view, scale, mpp, xf)
                 return
 
     if tol > 0 and len(work):
@@ -280,7 +286,7 @@ def _paint_chunk(p, chunk, snap: dict, view: tuple, scale: float, mpp: float,
                                         MapView._project_arr)
 
     _paint_layer(p, _style(snap, poly_paths, poly_bounds, line_paths, line_bounds,
-                           points, point_bounds, dots), view, scale, mpp)
+                           points, point_bounds, dots), view, scale, mpp, xf)
 
 
 def _style(snap, poly_paths=None, poly_bounds=None, line_paths=None,

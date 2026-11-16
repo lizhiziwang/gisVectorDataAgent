@@ -36,6 +36,14 @@ qgsmaprendererparalleljob.cpp / qgsvectorlayerrenderer.cpp / qgssimplifymethod.h
    每块画完按时间节流发 `layerProgress`，主线程先合成 provisional 帧显示，
    整帧完成后再由 final 帧替换。小内存图层仍走渲染集缓存（平移/缩放复用更快）。
    可用 `GIS_AGENT_STREAM_VECTOR=1/0` 强制开/关。
+10. **渲染后端可切（CPU 光栅 / GPU）**
+   默认 QImage + QPainter 光栅；在 Agent 设置「通用 → 地图渲染」里可以切成
+   GPU：同一套绘制命令画进离屏 FBO（Qt 的 OpenGL 画笔后端）再读回 QImage，
+   合成/上屏不变（`native/glraster.py`）。**GPU 那条路必须先把几何映射成设备
+   坐标**（`_paint_layer(..., xf=QTransform)`）：GL 顶点是 float32，1e8 量级的
+   世界坐标只剩十几像素分辨率，面会画成一整块实色。实测映射之后 GPU 与 CPU
+   基本持平（面和点略慢），所以默认还是 CPU；GPU 不可用时自动退回，并在设置
+   里说明原因。
 """
 from __future__ import annotations
 
@@ -49,11 +57,13 @@ import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen,
-                           QPixmap, QPolygonF)
+                           QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.layer_style import SOFT_OPS, resolve_vector_style, style_signature
 
+from .glraster import GLTarget, HAS_QT_GL
+from .glraster import probe as gl_probe
 from .labels import (LABEL_CAP, LABEL_TABLE_MAX, _grid_pick, build_label_data,
                      build_label_table)
 from .proj import project, unproject
@@ -137,6 +147,48 @@ PARALLEL_LAYERS = os.environ.get("GIS_AGENT_PARALLEL_LAYERS", "1").strip().lower
     "0", "false", "no", "off")
 PARALLEL_MAX_WORKERS = max(1, min(4, os.cpu_count() or 1))
 
+# --- 渲染后端：CPU 光栅 / GPU（Qt 的 OpenGL 画笔后端）----------------------
+# 默认 CPU。GPU 那条路是「同一套 QPainter 命令画进离屏 FBO 再读回 QImage」，
+# 之后的合成/上屏完全一样（见 native/glraster.py）。
+# 为什么默认不是 GPU：本机实测（tools/perf_backend.py）把几何映射成设备坐标后，
+# GL 与 CPU 基本持平（纯线偶尔略快，面和点慢 0~45%）。设置页里可以切，切换会立刻重画。
+# 注意：GPU 模式绘制时必须传 xf（设备坐标），否则 1e8 量级的顶点会被画成一整块实色。
+RENDER_BACKENDS = ("cpu", "gl")
+#: 当前生效的后端。渲染线程每次取图都会读它，主线程改完立刻生效。
+_RENDER_BACKEND = os.environ.get("GIS_AGENT_RENDER_BACKEND", "").strip().lower()
+if _RENDER_BACKEND not in RENDER_BACKENDS:
+    _RENDER_BACKEND = "cpu"
+_BACKEND_LOCK = threading.Lock()
+
+
+def render_backend() -> str:
+    """当前生效的渲染后端："cpu" / "gl"。"""
+    return _RENDER_BACKEND
+
+
+def gl_available(refresh: bool = False) -> tuple[bool, str]:
+    """GPU 后端能不能用：`(可用, 不可用的原因)`。"""
+    return gl_probe(refresh)
+
+
+def activate_backend(name: str, probe: bool = True) -> str:
+    """切换后端，返回**实际生效**的那个。
+
+    "gl" 只有在真能建出 GL 上下文时才生效；建不出来（无驱动 / 远程桌面 /
+    offscreen 平台）就退回 CPU —— 否则每帧都失败一次、图层全空。
+    """
+    global _RENDER_BACKEND
+    want = (name or "").strip().lower()
+    if want not in RENDER_BACKENDS:
+        want = "cpu"
+    if want == "gl" and probe:
+        ok, _why = gl_available()
+        if not ok:
+            want = "cpu"
+    with _BACKEND_LOCK:
+        _RENDER_BACKEND = want
+    return want
+
 
 def _stream_enabled(lay) -> bool:
     """这个图层是否走屏幕范围内的流式渲染。
@@ -191,12 +243,25 @@ def _rect_contains(outer: tuple, inner: tuple) -> bool:
 
 
 def _paint_layer(p: QPainter, lay: dict, view: tuple, scale: float,
-                 mpp: float = 0.0) -> None:
+                 mpp: float = 0.0, xf=None) -> None:
     """画一个图层（painter 已处于世界坐标变换下）。
 
     `view` 是当前视口的世界坐标矩形，用来裁掉不在视野里的路径批
     （对应 QGIS 的 `QgsRenderContext::extent()` 裁剪）。
+
+    `xf` 是 GPU 后端用的替代路径：painter 保持单位矩阵，几何先由 QTransform
+    在 Python 侧映射成**设备坐标**再画。为什么要这样：GL 后端的顶点是
+    float32，而地图的 painter 变换是「比例尺 1e6 + 平移 1e6 级」，顶点落到
+    1e8 量级只剩十几像素的分辨率 —— 实测路径会被画成一整块实色（面）或
+    一大片墨迹（线）。先映射成 0..1000 的设备坐标就正常了。
+    CPU 光栅走 `xf=None`，行为和以前完全一样。
     """
+    def _dev(path):
+        return path if xf is None else xf.map(path)
+
+    def _dev_pts(poly):
+        return poly if xf is None else xf.map(poly)
+
     op = lay["op"]
     raw = lay.get("style") or {}
     st = resolve_vector_style(op, lay.get("color") or "#2f6fed", raw,
@@ -222,7 +287,7 @@ def _paint_layer(p: QPainter, lay: dict, view: tuple, scale: float,
         p.setPen(pen)
         for i in _visible_indices(lay["poly_bounds"], view, lay["npoly_b"]):
             if i < lay["npoly"]:
-                p.drawPath(poly_paths[i])
+                p.drawPath(_dev(poly_paths[i]))
 
     if dots is not None:
         # 亚像素要素：一批点一次画完（drawPoints 一个调用就够，比逐要素快 10 倍）。
@@ -236,7 +301,7 @@ def _paint_layer(p: QPainter, lay: dict, view: tuple, scale: float,
             pen = QPen(hex_alpha(color, dot_a))
             pen.setWidth(0)
             p.setPen(pen)
-            p.drawPoints(poly)
+            p.drawPoints(_dev_pts(poly))
 
     if line_paths:
         p.setBrush(Qt.NoBrush)
@@ -252,7 +317,7 @@ def _paint_layer(p: QPainter, lay: dict, view: tuple, scale: float,
         p.setPen(pen)
         for i in _visible_indices(lay["line_bounds"], view, lay["nline_b"]):
             if i < lay["nline"]:
-                p.drawPath(line_paths[i])
+                p.drawPath(_dev(line_paths[i]))
 
     if points:
         if lay.get("point_dots"):
@@ -265,19 +330,24 @@ def _paint_layer(p: QPainter, lay: dict, view: tuple, scale: float,
                 pen.setCosmetic(True)
                 p.setPen(pen)
                 p.setBrush(Qt.NoBrush)
-                p.drawPoints(poly)
+                p.drawPoints(_dev_pts(poly))
         else:
             pen = QPen(QColor("#ffffff"))
             pen.setWidthF(1.3)
             pen.setCosmetic(True)
             p.setPen(pen)
             p.setBrush(QBrush(QColor(st["point_color"])))
-            # 点是固定像素大小 → 世界坐标下半径要除以缩放比
-            r = float(st["point_size"]) * 0.5 / max(scale, 1e-9)
+            # 点是固定像素大小 → 世界坐标下半径要除以缩放比；
+            # 设备坐标下（xf）半径本身就是像素，不用再除
+            r_dev = float(st["point_size"]) * 0.5
+            r = r_dev / max(scale, 1e-9)
             for i in _visible_indices(lay["point_bounds"], view, lay["npt_b"]):
                 if i < lay["npt"]:
                     x, y = points[i]
-                    p.drawEllipse(QPointF(x, y), r, r)
+                    if xf is None:
+                        p.drawEllipse(QPointF(x, y), r, r)
+                    else:
+                        p.drawEllipse(xf.map(QPointF(x, y)), r_dev, r_dev)
 
 
 class _RenderSet:
@@ -782,6 +852,8 @@ class _RenderWorker(QThread):
         self._current: _RenderJob | None = None
         self._wake = threading.Event()
         self._stop = False
+        #: GPU 后端的离屏画布（只有渲染线程用，随线程一起销毁）
+        self._gl = None
 
     # ------------------------------------------------------------------ 提交
     def submit(self, job: _RenderJob) -> None:
@@ -834,12 +906,47 @@ class _RenderWorker(QThread):
                     self._current = None
                 if self._stop:
                     break
+                if self._gl is not None and render_backend() != "gl":
+                    # 切回 CPU 了：把 GPU 上的 FBO 和上下文放掉
+                    self._release_gl()
                 self._wake.wait(0.2)
                 self._wake.clear()
             if self._stop:
                 break
+        self._release_gl()
 
     # ------------------------------------------------------------------ 渲染
+    def _gl_target(self, w: int, h: int, dpr: float):
+        """GPU 后端的离屏画布（懒建；只在渲染线程里用）。
+
+        返回 None 表示这一帧走 CPU：后端不是 gl、没有 QtOpenGL、
+        或者是从并行线程池的临时线程调进来的（GL 上下文换线程要重建，
+        每帧重建比重画还慢 —— GPU 模式本来就改走串行，见 `_render_job`）。
+        """
+        if render_backend() != "gl" or not HAS_QT_GL:
+            self._release_gl()
+            return None
+        if QThread.currentThread() is not self:
+            return None
+        if self._gl is None:
+            t = GLTarget(w, h, dpr)
+            if not t.ok:
+                # 一次都建不出来：直接退回 CPU，别每帧都失败一遍
+                activate_backend("cpu", probe=False)
+                return None
+            self._gl = t
+        else:
+            self._gl.resize(w, h, dpr)
+        return self._gl
+
+    def _release_gl(self) -> None:
+        if self._gl is not None:
+            try:
+                self._gl.release()
+            except Exception:  # noqa: BLE001
+                pass
+            self._gl = None
+
     def _paint_layer_job(self, job: _RenderJob, lj: "_LayerJob",
                          progress_gate=None) -> QImage | None:
         """画一个图层到独立 QImage（对应 QGIS 的 LayerRenderJob）。
@@ -847,10 +954,66 @@ class _RenderWorker(QThread):
         `progress_gate` 只在并行模式使用：`(lock, allowed, idx)`。并行时
         只允许「最下面的未完成层」发中间帧，避免上层先上屏、下层还没画，
         合成顺序看起来像图层顺序被打乱。
+
+        渲染后端（设置页「通用」→ 地图渲染）：
+        · cpu：QImage + QPainter 光栅，默认；
+        · gl：同一套绘制命令画进离屏 FBO（Qt 的 OpenGL 画笔后端）再读回
+          QImage —— 两条路共用下面这一份 `_draw`，合成/上屏完全不变。
         """
         if lj.snap is None:
             return None
         dpr = job.dpr
+        last_emit = [0.0]
+
+        def _progress(snap) -> None:
+            # 只在中间块后面发：图层图还在继续画，必须 copy 一份给主线程，
+            # 否则合成线程会读到半张图。
+            if job.cancelled:
+                return
+            if progress_gate is not None:
+                lock, allowed, idx = progress_gate
+                with lock:
+                    if idx > allowed[0]:
+                        return
+            interval = (STREAM_PROGRESS_INTERVAL_SMALL
+                        if job.w * job.h <= STREAM_PROGRESS_SMALL_PIXELS
+                        else STREAM_PROGRESS_INTERVAL)
+            now = time.perf_counter()
+            if now - last_emit[0] < interval:
+                return
+            last_emit[0] = now
+            cp = snap()
+            if cp is None:
+                return
+            cp.setDevicePixelRatio(dpr)
+            self.layerProgress.emit(lj.lid, cp, job.epoch)
+
+        def _draw(p, snap, xf=None) -> None:
+            # xf=None：painter 上带世界坐标变换（CPU 光栅）；
+            # xf=QTransform：painter 保持单位矩阵，几何在 Python 侧映射成设备
+            # 坐标（GPU 后端 —— GL 顶点 float32 扛不住 1e8 量级的世界坐标）。
+            if xf is None:
+                p.translate(job.tx, job.ty)
+                p.scale(job.scale, job.scale)
+            if lj.snap.get("stream"):
+                from .vectorstream import paint_stream_layer
+
+                paint_stream_layer(p, lj.snap, job.world, job.scale, job.mpp,
+                                   cancelled=lambda: job.cancelled,
+                                   on_progress=lambda: _progress(snap),
+                                   xf=xf)
+            else:
+                _paint_layer(p, lj.snap, job.world, job.scale, job.mpp, xf)
+
+        gl = self._gl_target(job.w, job.h, dpr)
+        if gl is not None:
+            xf = QTransform()
+            xf.translate(job.tx, job.ty)
+            xf.scale(job.scale, job.scale)
+            img = gl.paint(lambda p, snap: _draw(p, snap, xf))
+            if img is not None:
+                return img
+            # 这一帧 GL 失败了（驱动丢了/显存不够）：退回 CPU 把图补上
         img = QImage(max(1, int(job.w * dpr)), max(1, int(job.h * dpr)),
                      QImage.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
@@ -858,41 +1021,8 @@ class _RenderWorker(QThread):
         p = QPainter(img)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, False)
-        p.translate(job.tx, job.ty)
-        p.scale(job.scale, job.scale)
         try:
-            if lj.snap.get("stream"):
-                from .vectorstream import paint_stream_layer
-
-                last_emit = [0.0]
-
-                def _progress() -> None:
-                    # 只在中间块后面发：图层图还在同一张 QImage 上继续画，
-                    # 必须 copy 一份给主线程，否则合成线程会读到半张图。
-                    if job.cancelled:
-                        return
-                    if progress_gate is not None:
-                        lock, allowed, idx = progress_gate
-                        with lock:
-                            if idx > allowed[0]:
-                                return
-                    interval = (STREAM_PROGRESS_INTERVAL_SMALL
-                                if img.width() * img.height()
-                                <= STREAM_PROGRESS_SMALL_PIXELS
-                                else STREAM_PROGRESS_INTERVAL)
-                    now = time.perf_counter()
-                    if now - last_emit[0] < interval:
-                        return
-                    last_emit[0] = now
-                    cp = img.copy()
-                    cp.setDevicePixelRatio(dpr)
-                    self.layerProgress.emit(lj.lid, cp, job.epoch)
-
-                paint_stream_layer(p, lj.snap, job.world, job.scale, job.mpp,
-                                   cancelled=lambda: job.cancelled,
-                                   on_progress=_progress)
-            else:
-                _paint_layer(p, lj.snap, job.world, job.scale, job.mpp)
+            _draw(p, lambda: img.copy())
         finally:
             p.end()
         return img
@@ -903,8 +1033,11 @@ class _RenderWorker(QThread):
         `GIS_AGENT_PARALLEL_LAYERS=0` 可退回严格串行，便于对照。
         并行路径对应 `QgsMapRendererParallelJob::prepareJobs()`：每个图层
         一个任务、各画各的 QImage，按原始图层顺序发 `layerReady` 后再合成。
+
+        GPU 后端强制串行：GL 上下文只能被一个线程 current，线程池里的临时
+        线程每帧重建上下文比重画还慢（见 `_gl_target`）。
         """
-        if PARALLEL_LAYERS:
+        if PARALLEL_LAYERS and render_backend() != "gl":
             self._render_job_parallel(job)
             return
         for lj in job.jobs:
@@ -1051,12 +1184,15 @@ class MapView(QWidget):
         self._geo_rev = 0             # 几何版本号（渲染集提交时 +1）
         self._rendered_geo_rev = -1   # 已经渲染过的几何版本
         self._loading = False         # 外部正在解析数据（期间暂停构建）
+        #: 当前渲染后端（"cpu" / "gl"），见模块级 `render_backend()`
+        self._backend = render_backend()
 
         # 图层图像（对应 QGIS 的 LayerRenderJob.img + QgsMapRendererCache）
         self._layer_imgs: dict[str, QImage] = {}   # 当前世代各图层的图
         #: 图层 id → 这张图是**按哪个视口**渲的 (scale, tx, ty, w, h)。
         #: 合成时用它把过期图挪到正确位置，见 `_blit_view_image`。
         self._layer_views: dict[str, tuple] = {}
+        self._low_memory = False
         self._img_cache: dict[str, tuple] = {}     # lid -> (cacheKey, QImage)
         self._img_keys: dict[str, tuple] = {}      # lid -> 本次请求算出的 cacheKey
         # 同步合成缓冲（测试/兼容路径）；生产渲染走 `_ComposeWorker` 异步出图。
@@ -1184,6 +1320,51 @@ class MapView(QWidget):
                     bounds_worker.wait(3000)
             except Exception:
                 pass
+
+    def set_low_memory(self, on: bool, rerender: bool = True) -> bool:
+        """低内存模式：不建整层 LOD 路径缓存，已有的也丢掉。
+
+        整层粗路径是「省域视图不碰磁盘」的代价：47 万条道路的 QPainterPath 要
+        130MB 上下。低内存模式下宽视野每帧按 bbox 重读源文件（4 层省域约 6s），
+        换来的是常驻内存从 ~350MB 降到 ~220MB。
+        """
+        on = bool(on)
+        changed = on != self._low_memory
+        self._low_memory = on
+        if not on or not changed:
+            return changed
+        for c in self._cache.values():
+            if getattr(c, "provider", None) is not None and c.lod_state:
+                c.sets = []
+                c.lod_state = ""
+                c.rev += 1
+        self._img_cache.clear()
+        if rerender:
+            self._invalidate_frame(0)
+            self._start_render()
+        return changed
+
+    def low_memory(self) -> bool:
+        return self._low_memory
+
+    def set_render_backend(self, name: str, rerender: bool = True) -> str:
+        """切换 CPU / GPU 渲染后端，返回**实际生效**的那个。
+
+        "gl" 在这台机器上不可用时（没有 OpenGL / 远程桌面 / offscreen）
+        自动退回 "cpu"；切换成功后清掉按旧后端画的图层缓存并立刻重画 ——
+        两套后端的抗锯齿细节不同，混着用会出现「切到 GPU 了，图还是旧的」。
+        """
+        want = activate_backend(name)
+        if want != self._backend:
+            self._backend = want
+            self._img_cache.clear()
+            self._img_keys.clear()
+            self._layer_imgs.clear()
+            self._layer_views.clear()
+            self._rendered_geo_rev = -1
+            if rerender and self.width() > 10 and self.height() > 10:
+                self._start_render()
+        return want
 
     def __del__(self):  # noqa: D105
         # 兜底：非正常退出（没有走 closeEvent）时也尽量把线程停掉
@@ -1348,6 +1529,8 @@ class MapView(QWidget):
             return
         if c.extent is None or self._view_need(c) is None:
             return
+        if self._low_memory:
+            return          # 低内存模式：宁可每帧重读源文件，也不留整层路径
         if self.mpp() < LOD_MIN_MPP:
             return          # 城市级用不到整层粗路径；等缩到宽视野再建
         try:

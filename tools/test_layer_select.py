@@ -34,6 +34,19 @@ win.refresh_layers()
 app.processEvents()
 
 mv = win.map
+# 加图层会排队一次「缩放到全图」，那是异步的：等它做完再钉住视野，
+# 否则它会落到后面的断言里，看起来像「点选图层把视野拽走了」。
+import time as _time
+_t0 = _time.perf_counter()
+while _time.perf_counter() - _t0 < 15:
+    app.processEvents()
+    _time.sleep(0.01)
+    if (not mv._has_pending() and not getattr(mv, "_vec_busy", False)
+            and not getattr(mv, "_fit_pending", None)
+            and not getattr(mv, "_fit_all_pending", False)):
+        break
+for _ in range(8):
+    app.processEvents()
 mv.center = (104.05, 30.05)
 mv.scale = 1234.0
 before = (mv.center, mv.scale)

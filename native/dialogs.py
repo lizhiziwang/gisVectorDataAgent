@@ -833,7 +833,8 @@ class ImportDataDialog(QDialog):
     def _add_gpkg(self, path: Path) -> None:
         infos = []
         try:
-            import pyogrio
+            from app._lazy import pyogrio_module as _pyogrio_mod
+            pyogrio = _pyogrio_mod()
             for name, geom in pyogrio.list_layers(path):
                 name = str(name)
                 try:

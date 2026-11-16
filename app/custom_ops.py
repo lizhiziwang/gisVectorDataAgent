@@ -18,10 +18,12 @@ import re
 import time
 from pathlib import Path
 
-import geopandas as gpd
 import numpy as np
-import pandas as pd
 import shapely
+
+from ._lazy import lazy_module
+pd = lazy_module("pandas")
+gpd = lazy_module("geopandas")
 
 ROOT = Path(__file__).resolve().parent.parent
 OPS_DIR = ROOT / "data" / "operators"

@@ -14,11 +14,12 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-import geopandas as gpd
-import pandas as pd
-
 from .raster import RASTER_EXTS
 from .util import json_safe
+
+from ._lazy import lazy_module
+pd = lazy_module("pandas")
+gpd = lazy_module("geopandas")
 
 VECTOR_EXTS = (".shp", ".gpkg", ".geojson", ".json", ".kml", ".gml", ".gdb")
 
@@ -222,7 +223,8 @@ def file_info(path: Path) -> dict:
         except Exception:
             return info
     try:
-        import pyogrio
+        from ._lazy import pyogrio_module as _pyogrio_mod
+        pyogrio = _pyogrio_mod()
         meta = pyogrio.read_info(path)
         info["features"] = int(meta.get("features") or 0)
         info["geom"] = str(meta.get("geometry_type") or "")

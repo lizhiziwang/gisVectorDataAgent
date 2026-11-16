@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import (QEvent, QEventLoop, QObject, QPoint, QPointF, QRect, QRectF, QSize,
                             Qt, QTimer, Signal)
 
-from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeySequence, QPainter,
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeySequence, QPainter, QPen,
                            QShortcut)
 from PySide6.QtWidgets import (QApplication, QAbstractItemView, QCheckBox, QDialog, QFileDialog,
                                QFrame, QGridLayout,
@@ -50,11 +50,13 @@ from .compare import MapCompareDialog, MapCompareWidget
 from .dbpanel import DbConnectionsPanel
 from .dialogs import (ImportDataDialog, ImportDialog, NewToolDialog, OnlineMapDialog,
                       OperatorDialog, TableDialog)
+from .flow_design import FlowDesignDialog
 from .format import fmt_num
+from .icons import flow_icon
 from .mapview import MapView
 from .style_dialog import LayerStyleDialog
 from .taskcenter import TaskNotice
-from .theme import QSS
+from .theme import COLORS, QSS
 from .widgets import ElideLabel
 from .workspace import WorkspacePanel
 from .pyramid import PyramidWorker, has_overviews, overview_factors
@@ -497,6 +499,78 @@ class _TaskBridge(QObject):
     event = Signal(str, str, object)
 
 
+class WindowButton(QPushButton):
+    """无边框窗口控制按钮：自绘线性图标，悬停暖底，关闭用陶土色。"""
+
+    _LABELS = {"min": "最小化", "max": "最大化", "restore": "还原", "close": "关闭"}
+    _TEXTS = {"min": "—", "max": "□", "restore": "❐", "close": "×"}
+
+    def __init__(self, kind: str, parent=None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._hover = False
+        self.setFixedSize(32, 26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setObjectName("winClose" if kind == "close" else "winCtrl")
+        # 图标由 paintEvent 绘制；文本只留给辅助技术 / 兼容旧断言
+        self.setText(self._TEXTS.get(kind, ""))
+        self.setAccessibleName(self._LABELS.get(kind, ""))
+
+    def set_kind(self, kind: str) -> None:
+        if kind == self._kind:
+            return
+        self._kind = kind
+        self.setText(self._TEXTS.get(kind, ""))
+        self.setAccessibleName(self._LABELS.get(kind, ""))
+        self.update()
+
+    def enterEvent(self, e):  # noqa: N802
+        self._hover = True
+        super().enterEvent(e)
+        self.update()
+
+    def leaveEvent(self, e):  # noqa: N802
+        self._hover = False
+        super().leaveEvent(e)
+        self.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        close = self._kind == "close"
+        hover = self._hover or self.isDown()
+        if hover:
+            if close:
+                bg = QColor("#b8563a" if self.isDown() else COLORS["accent"])
+            else:
+                bg = QColor("#e9e3d5" if self.isDown() else "#f2efe6")
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 7, 7)
+        color = QColor("#ffffff" if close and hover else
+                       COLORS["ink"] if hover else COLORS["muted"])
+        pen = QPen(color, 1.35)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        cx, cy = w / 2.0, h / 2.0
+        if self._kind == "min":
+            p.drawLine(QPointF(cx - 5, cy), QPointF(cx + 5, cy))
+        elif self._kind == "max":
+            p.drawRoundedRect(QRectF(cx - 5, cy - 5, 10, 10), 2.2, 2.2)
+        elif self._kind == "restore":
+            # 后窗只留左上两个边，前窗完整，10px 下比两个全框更干净
+            p.drawLine(QPointF(cx - 5.5, cy - 2), QPointF(cx - 5.5, cy - 5.5))
+            p.drawLine(QPointF(cx - 5.5, cy - 5.5), QPointF(cx - 2, cy - 5.5))
+            p.drawRoundedRect(QRectF(cx - 2.5, cy - 2.5, 8, 8), 2.2, 2.2)
+        else:
+            p.drawLine(QPointF(cx - 4.5, cy - 4.5), QPointF(cx + 4.5, cy + 4.5))
+            p.drawLine(QPointF(cx + 4.5, cy - 4.5), QPointF(cx - 4.5, cy + 4.5))
+
+
 class _TitleBar(QFrame):
     """无边框窗口的自绘标题栏：拖动 / 双击最大化。"""
 
@@ -925,6 +999,13 @@ class MainWindow(QMainWindow):
         self._notify_stage("ui")
         self.setStyleSheet(QSS)
         self._build()
+        # 地图渲染后端（Agent 设置 →「通用」→ 地图渲染）：GPU 不可用时自动退回 CPU
+        try:
+            self.map.set_render_backend(load_cfg().get("map_backend") or "cpu",
+                                        rerender=False)
+            self.map.set_low_memory(bool(load_cfg().get("low_memory")), rerender=False)
+        except Exception:      # noqa: BLE001  后端起不来不能挡住启动
+            pass
         # 左栏「图层 / 工具库」的分隔条：先按上次拖出来的高度摆好（此刻窗口还没
         # 显示，这里只是「想要的尺寸」，QSplitter 首次布局会按可用空间换算），
         # showEvent 里再对齐一次。
@@ -1160,8 +1241,16 @@ class MainWindow(QMainWindow):
         hl.addLayout(titles)
         hl.addStretch(1)
 
-        # 顶栏只留一个入口：「Agent 设置」里统管 模型 / 记忆 / 技能 / 工具 / 通用。
+        # 顶栏只留两个入口：「流程设计」搭可视化流程，「Agent 设置」里统管
+        # 模型 / 记忆 / 技能 / 工具 / 通用。
         # 导入类按钮也都不在这里 —— 走左栏「拖入文件」区，标题栏越安静越好。
+        self.btn_flow_design = QPushButton(flow_icon(15), " 流程设计")
+        self.btn_flow_design.setObjectName("ghost")
+        self.btn_flow_design.setToolTip(
+            "用节点图编排矢量数据处理流程；也可以对 Agent 说一句话，让它自动搭图")
+        self.btn_flow_design.clicked.connect(lambda: self.open_flow_design())
+        hl.addWidget(self.btn_flow_design)
+
         self.btn_agent_settings = QPushButton("⚙ Agent 设置")
         self.btn_agent_settings.setObjectName("ghost")
         self.btn_agent_settings.setToolTip(
@@ -1169,31 +1258,37 @@ class MainWindow(QMainWindow):
         self.btn_agent_settings.clicked.connect(lambda: self.open_agent_settings())
         hl.addWidget(self.btn_agent_settings)
 
-        # 无边框窗口：最小化 / 最大化 / 关闭放在 Agent 设置右侧
-        hl.addSpacing(4)
-        self.btn_min = QPushButton("—")
-        self.btn_min.setObjectName("winCtrl")
-        self.btn_min.setFixedSize(24, 22)
+        # 无边框窗口：最小化 / 最大化 / 关闭收进右侧的小控件组
+        hl.addSpacing(6)
+        sep = QFrame()
+        sep.setObjectName("winSep")
+        sep.setFixedSize(1, 16)
+        sep.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        hl.addWidget(sep)
+        hl.addSpacing(2)
+
+        win_box = QFrame()
+        win_box.setObjectName("winBox")
+        wl = QHBoxLayout(win_box)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.setSpacing(2)
+
+        self.btn_min = WindowButton("min")
         self.btn_min.setToolTip("最小化")
-        self.btn_min.setCursor(Qt.PointingHandCursor)
         self.btn_min.clicked.connect(self.showMinimized)
-        hl.addWidget(self.btn_min)
+        wl.addWidget(self.btn_min)
 
-        self.btn_max = QPushButton("□")
-        self.btn_max.setObjectName("winCtrl")
-        self.btn_max.setFixedSize(24, 22)
+        self.btn_max = WindowButton("max")
         self.btn_max.setToolTip("最大化")
-        self.btn_max.setCursor(Qt.PointingHandCursor)
         self.btn_max.clicked.connect(self.toggle_maximize)
-        hl.addWidget(self.btn_max)
+        wl.addWidget(self.btn_max)
 
-        self.btn_close = QPushButton("×")
-        self.btn_close.setObjectName("winClose")
-        self.btn_close.setFixedSize(24, 22)
+        self.btn_close = WindowButton("close")
         self.btn_close.setToolTip("关闭")
-        self.btn_close.setCursor(Qt.PointingHandCursor)
         self.btn_close.clicked.connect(self.close)
-        hl.addWidget(self.btn_close)
+        wl.addWidget(self.btn_close)
+
+        hl.addWidget(win_box)
         self._sync_window_buttons()
         return bar
 
@@ -1209,10 +1304,10 @@ class MainWindow(QMainWindow):
         if btn is None:
             return
         if self.isMaximized():
-            btn.setText("❐")
+            btn.set_kind("restore")
             btn.setToolTip("还原")
         else:
-            btn.setText("□")
+            btn.set_kind("max")
             btn.setToolTip("最大化")
 
     def changeEvent(self, e):  # noqa: N802
@@ -1757,6 +1852,7 @@ class MainWindow(QMainWindow):
                         (QKeySequence.Redo, self.redo),
                         (QKeySequence("Ctrl+Y"), self.redo),
                         (QKeySequence("Ctrl+Shift+S"), self.export_view),
+                        (QKeySequence("Ctrl+Shift+F"), self.open_flow_design),
                         (QKeySequence("Esc"), self._escape)):
             sc = QShortcut(seq, self)
             sc.activated.connect(fn)
@@ -4373,6 +4469,15 @@ class MainWindow(QMainWindow):
         self.set_status(f"已导出 {path.name}")
         QMessageBox.information(self, "导出完成", f"已保存到：\n{path}")
 
+    def open_flow_design(self) -> None:
+        """顶栏「流程设计」：可视化编排矢量数据处理流程（也支持 Agent 自动搭图）。"""
+        dlg = FlowDesignDialog(self, store=self.store, planner=self.planner, win=self)
+        self._flow_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._flow_dialog = None
+
     def open_agent_settings(self, tab: str | None = None) -> None:
         """头部唯一的设置入口：模型 / 记忆 / 技能 / 工具 / 通用。
 
@@ -4386,9 +4491,34 @@ class MainWindow(QMainWindow):
         if accepted:
             # 模型页可能改过接口；顶栏虽然不再有状态胶囊，聊天区标题那行要跟着刷新。
             self._refresh_planner_state()
+            self._apply_render_backend()
+            self._apply_low_memory()
             if dlg.new_tool_requested:
                 # 生成工具有自己的弹窗流程，等设置窗口关掉再走，避免两层模态叠在一起。
                 QTimer.singleShot(0, self.prompt_new_operator)
+
+    def _apply_low_memory(self) -> None:
+        """设置页保存后立刻生效（不用重启）。"""
+        on = bool(load_cfg().get("low_memory"))
+        if self.map.set_low_memory(on):
+            self.set_status(f"低内存模式已{'开启' if on else '关闭'}", 4000)
+
+    def _apply_render_backend(self) -> None:
+        """按设置切地图渲染后端（CPU / GPU），并给一句看得见的反馈。
+
+        GPU 只在真能建出 GL 上下文时生效；建不出来（远程桌面、无明显 GPU）
+        就退回 CPU 并说明，避免用户以为「勾了 GPU 却没变」。
+        """
+        want = load_cfg().get("map_backend") or "cpu"
+        try:
+            got = self.map.set_render_backend(want)
+        except Exception as e:      # noqa: BLE001
+            self.set_status(f"切换渲染后端失败：{e}")
+            return
+        if want == "gl" and got != "gl":
+            self.set_status("这台机器用不了 GPU 渲染，已退回 CPU 光栅")
+        else:
+            self.set_status("地图渲染后端：" + ("GPU（OpenGL）" if got == "gl" else "CPU 光栅"))
 
     def _apply_tool_settings(self) -> None:
         """把设置页保存的「停用工具」同步到运行时，并刷新左栏工具库。"""

@@ -4,6 +4,9 @@
 GL 只在**线描边**上快，画面要素和点要素反而慢一到两个数量级。
 要把渲染后端搬去 GL 之前，请先在这个机器上跑一遍它。
 
+（应用里 Agent 设置 →「通用」→ 地图渲染 可以切后端；设置页里的提示数字
+就是从这份脚本 + 本机实测来的。）
+
 做法：真 windows 平台（需要真 GL 上下文）+ 离屏 FBO，用 QPainter 画同一批
 QPainterPath（就是应用里那套渲染集），每层分别计时；顺手统计落笔像素，
 防止「其实什么都没画」的假结果（第一次测就踩过：路径被挪到画布外，量到的只是裁剪时间）。
@@ -110,10 +113,29 @@ def main() -> None:
         if not gl.ok:
             gl = None
 
-    def draw(p, lay):
-        p.translate(snap["tx"], snap["ty"])
-        p.scale(snap["scale"], snap["scale"])
-        mapview._paint_layer(p, lay, snap["view"], snap["scale"], snap["mpp"])
+    # CPU：painter 上带世界坐标变换；GL：painter 单位矩阵 + 设备坐标路径
+    # （GL 顶点是 float32，1e8 量级的世界坐标会把路径画成一整块实色）
+    from PySide6.QtGui import QTransform
+    xf = QTransform()
+    xf.translate(snap["tx"], snap["ty"])
+    xf.scale(snap["scale"], snap["scale"])
+
+    def paint_layer(p, lay, device):
+        # 源文件图层是流式快照（没有预建路径），走 paint_stream_layer；
+        # 内存图层是渲染集（poly_paths / line_paths），走 _paint_layer。
+        import native.vectorstream as vectorstream
+        if lay.get("stream"):
+            vectorstream.paint_stream_layer(p, lay, snap["view"], snap["scale"],
+                                            snap["mpp"], xf=(xf if device else None))
+        else:
+            mapview._paint_layer(p, lay, snap["view"], snap["scale"], snap["mpp"],
+                                 xf if device else None)
+
+    def draw(p, lay, device=False):
+        if not device:
+            p.translate(snap["tx"], snap["ty"])
+            p.scale(snap["scale"], snap["scale"])
+        paint_layer(p, lay, device)
 
     print(f"\n{'图层':34s}{'路径/线批':>12s}{'CPU':>10s}{'GL':>10s}{'GL/CPU':>9s}")
     for lay in snap["layers"]:
@@ -136,21 +158,26 @@ def main() -> None:
         ratio = gl_txt = ""
         gl_dt = None
         if gl is not None:
-            gl.paint(lambda p: draw(p, lay))
+            gl.paint(lambda p: draw(p, lay, device=True))
             t = time.perf_counter()
-            img_gl = gl.paint(lambda p: draw(p, lay))
+            img_gl = gl.paint(lambda p: draw(p, lay, device=True))
             gl_dt = 1000 * (time.perf_counter() - t)
             ratio = f"{gl_dt / tc:.2f}×"
             gl_txt = f"{gl_dt:.0f} ms"
             if ink(img_gl) < ink(img_cpu) * 0.5:
                 gl_txt += "(?)"
-        print(f"{name[:34]:34s}{lay['npoly']:>5d}/{lay['nline']:<6d}"
+        npoly = lay.get("npoly")
+        nline = lay.get("nline")
+        counts = (f"{npoly:>5d}/{nline:<6d}" if npoly is not None else
+                  f"{'流式':>5s}/{str(lay.get('count') or 0):<6s}")
+        print(f"{name[:34]:34s}{counts}"
               f"{tc:>8.0f} ms{gl_txt:>12s}{ratio:>9s}")
 
-    print("\n结论（这台机器，2026-10）：线要素 GL 快约 2 倍；面要素 GL 慢 7~9 倍；"
-          "\n24 万个点 GL 慢 100 倍以上（QPainter 在 GL 上走 stencil 三角化，"
-          "\n大量小面/点等于把描边开销换成了三角化开销）。"
-          "\n所以后端保持 CPU 光栅，性能花在「1px 笔宽 + 包围盒向量化」上更划算。")
+    print("\n结论（这台机器，2026-11，几何已映射成设备坐标）：GPU 与 CPU 基本持平。"
+          "\n线要素偶尔略快（~1.0×）；面要素慢 0~45%；点更多。"
+          "\n（旧版本没做设备坐标映射，GL 把 1e8 量级的顶点画成了一整块实色，"
+          "\n那些「快 2 倍」的旧数字是错的。）"
+          "\n所以后端保持 CPU 光栅，性能花在「1px 笔宽 + 包围盒裁剪」上更划算。")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Agent 设置窗口：一个入口管全部配置。
 
 页签：模型（接口地址 / Key / 格式 / 测试连接）· 记忆（偏好 / 事实 / 工作流）·
-技能 · 工具库 · 通用（逐步确认、技能开关）。
+技能 · 工具库 · 通用（逐步确认、技能开关、地图渲染后端）。
 
 以前顶部标题栏还有「模型设置」「记忆」「大模型规划」三个独立按钮，现在都收进
 这个窗口 —— 标题栏只留一个「Agent 设置」，界面更安静，配置也只有一处可找。
@@ -10,11 +10,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
-                               QScrollArea, QTabWidget, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox,
+                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea,
+                               QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+                               QWidget)
 
 from app import custom_ops
 from app import tool_prefs
@@ -26,6 +27,7 @@ from app.tool_catalog import is_custom, tool_tree
 from app.tool_prefs import is_enabled
 
 from .dialogs import ModelSettingsPage, OperatorDialog
+from .glraster import probe as probe_gl
 from .memory_panel import MemoryPage
 
 
@@ -662,6 +664,56 @@ class AgentSettingsDialog(QDialog):
         tip2.setWordWrap(True)
         vl.addWidget(tip2)
 
+        # ---- 地图渲染后端（CPU 光栅 / GPU）
+        rtitle = QLabel("地图渲染")
+        rtitle.setObjectName("panelTitle")
+        # 一条上边线当分隔：单独放一个 1px 的 QFrame 在某些平台上被压成 0 高
+        rtitle.setStyleSheet(
+            "QLabel#panelTitle { border-top: 1px solid #e7e3d8; padding-top: 9px; }")
+        vl.addWidget(rtitle)
+        rrow = QHBoxLayout()
+        rrow.setContentsMargins(0, 0, 0, 0)
+        rrow.setSpacing(14)
+        self.radio_cpu = QRadioButton("CPU 光栅（默认）")
+        self.radio_gl = QRadioButton("GPU（OpenGL）")
+        self._backend_group = QButtonGroup(self)
+        self._backend_group.addButton(self.radio_cpu)
+        self._backend_group.addButton(self.radio_gl)
+        rrow.addWidget(self.radio_cpu)
+        rrow.addWidget(self.radio_gl)
+        rrow.addStretch(1)
+        vl.addLayout(rrow)
+        want_gl = str(cfg.get("map_backend") or "cpu").lower() == "gl"
+        (self.radio_gl if want_gl else self.radio_cpu).setChecked(True)
+        self.radio_gl.toggled.connect(self._on_gl_toggled)
+        # 这台机器能不能用 GPU：建不出 GL 上下文就禁用那个选项并说明原因
+        ok, why = probe_gl()
+        self.gl_available = bool(ok)
+        if not ok:
+            self.radio_gl.setEnabled(False)
+            self.radio_gl.setChecked(False)
+            self.radio_cpu.setChecked(True)
+            self.radio_gl.setToolTip(why)
+
+        # ---- 低内存模式
+        lmtitle = QLabel("内存")
+        lmtitle.setObjectName("panelTitle")
+        lmtitle.setStyleSheet(
+            "QLabel#panelTitle { border-top: 1px solid #e7e3d8; padding-top: 9px; }")
+        vl.addWidget(lmtitle)
+        self.chk_lowmem = QCheckBox("低内存模式（大图层不快存整层路径）")
+        self.chk_lowmem.setChecked(bool(cfg.get("low_memory", False)))
+        self.chk_lowmem.setToolTip(
+            "开启后不再为源文件图层预建「整层粗路径」缓存：常驻内存能少 100MB 上下，"
+            "代价是省域这种宽视野每次平移/缩放都要把源文件按视野重读一遍"
+            "（47 万条道路约 3.5 秒）。单个图层、示例数据、库表图层都不受影响。")
+        vl.addWidget(self.chk_lowmem)
+        lmtip = QLabel("关着的时候省域平移不碰磁盘（快，但整层路径要占内存）；"
+                       "开着更省内存，宽视野每帧要重读源文件。")
+        lmtip.setObjectName("muted")
+        lmtip.setWordWrap(True)
+        vl.addWidget(lmtip)
+
         vl.addStretch(1)
         model_row = QHBoxLayout()
         model = QLabel("模型接口在「模型」页配置，记忆在「记忆」页管理。")
@@ -672,6 +724,19 @@ class AgentSettingsDialog(QDialog):
         vl.addLayout(model_row)
         return w
 
+    def _on_gl_toggled(self, on: bool) -> None:
+        """勾 GPU 时再确认一次环境（GPU 是在渲染线程里另建上下文的）。"""
+        if not on:
+            return
+        ok, why = probe_gl(refresh=True)
+        self.gl_available = bool(ok)
+        if not ok:
+            self.radio_gl.setChecked(False)
+            self.radio_cpu.setChecked(True)
+            QMessageBox.information(
+                self, "GPU 渲染",
+                f"当前环境用不了 GPU 渲染：\n{why}\n\n地图继续用 CPU 光栅。")
+
     # ------------------------------------------------------------- 保存
     def _save(self) -> bool:
         cfg = load_cfg()
@@ -680,6 +745,8 @@ class AgentSettingsDialog(QDialog):
             cfg.update(self.model_page.value())
         cfg["confirm_steps"] = bool(self.chk_confirm.isChecked())
         cfg["skills_enabled"] = bool(self.chk_skills.isChecked())
+        cfg["map_backend"] = "gl" if self.radio_gl.isChecked() else "cpu"
+        cfg["low_memory"] = bool(self.chk_lowmem.isChecked())
         disabled = set(str(x) for x in (cfg.get("skills_disabled") or []))
         for s in list_skills():
             if self._enabled_state(s):

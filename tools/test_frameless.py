@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("GIS_AGENT_PERSIST", "0")
 os.environ.setdefault("GIS_AGENT_CONFIRM_STEPS", "0")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 FAILS = []
@@ -42,26 +42,37 @@ def main() -> int:
     check("最小化按钮", win.btn_min.text(), "—")
     check("最大化按钮", win.btn_max.text(), "□")
     check("关闭按钮", win.btn_close.text(), "×")
+    check("三个按钮同尺寸",
+          (win.btn_min.size() == win.btn_max.size() == win.btn_close.size()), True)
+    check("按钮是自绘控件",
+          all(type(b).__name__ == "WindowButton" for b in
+              (win.btn_min, win.btn_max, win.btn_close)), True)
+
+    def left(w):
+        return w.mapTo(win, QPoint(0, 0)).x()
+
     check("排列顺序",
-          (win.btn_agent_settings.x() < win.btn_min.x() < win.btn_max.x()
-           < win.btn_close.x()), True)
-    check("关闭按钮在窗口内", win.btn_close.geometry().right() <= win.width(), True)
+          (left(win.btn_agent_settings) < left(win.btn_min) < left(win.btn_max)
+           < left(win.btn_close)), True)
+    check("关闭按钮在窗口内", left(win.btn_close) + win.btn_close.width() <= win.width(), True)
 
     print("[3] 最大化 / 还原")
     win.toggle_maximize()
     app.processEvents()
     check("最大化生效", win.isMaximized(), True)
     check("最大化图标", win.btn_max.text(), "❐")
+    check("最大化图标状态", win.btn_max._kind, "restore")
     win.toggle_maximize()
     app.processEvents()
     check("还原生效", win.isMaximized(), False)
     check("还原图标", win.btn_max.text(), "□")
+    check("还原图标状态", win.btn_max._kind, "max")
 
     print("[4] 尺寸手柄")
     check("右下角尺寸手柄", win.size_grip.isVisible(), True)
 
     print("[5] 边框拖拽缩放（无边框窗口要自己回答 WM_NCHITTEST）")
-    from PySide6.QtCore import QPoint, QRect
+    from PySide6.QtCore import QRect
 
     from native.app import (EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, RESIZE_MARGIN,
                             edge_at, hit_test_code, msg_screen_point)

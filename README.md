@@ -3,7 +3,7 @@
 一句话操作矢量数据：拖进 Shapefile / GeoJSON，用中文说需求，Agent 规划算子链、真实执行空间运算、生成新图层，并在内置地图上直接看结果。
 
 界面是**纯 Qt 原生控件**（PySide6 + QWidget + QPainter），没有任何 WebView / 浏览器内核，进程里不会出现 `msedgewebview2.exe`。
-窗口使用自绘无边框标题栏：顶部空白/品牌区可拖动，右上角「Agent 设置」右侧是最小化 / 最大化 / 关闭；
+窗口使用自绘无边框标题栏：顶部空白/品牌区可拖动，右上角是「流程设计」「Agent 设置」和最小化 / 最大化 / 关闭；
 **四边和四角都能拖拽改窗口大小**（无边框窗口靠回答 `WM_NCHITTEST` 把边缘交回系统，光标、贴边半屏
 和普通窗口一致），右下角另有尺寸手柄，双击顶部栏可最大化/还原。
 
@@ -188,6 +188,7 @@ RecordBatch，是 500 万要素按批流式渲染的关键。连 PostgreSQL / Po
   保存后地图立刻按新样式重画，颜色同步到图层行色块和图例；样式随会话保存，切换/重开会话还在。
   **没动过样式的图层外观和以前完全一致**。
 - **中间**：QPainter 自绘地图，支持拖拽平移、滚轮缩放（以光标为中心）、双击放大、点击看属性、经纬网与比例尺。
+  渲染后端可在 Agent 设置 →「通用」→ 地图渲染 里切 CPU / GPU（详见「渲染后端」一节；默认 CPU）。
   鼠标移动不在地图上做悬停命中测试，避免大图层因悬停触发整层读取。  **Shift + 拖拽 = 框选**（只作用于左栏当前图层）：选中的要素描朱红边 + 淡填充，状态栏实时报数量，
   这时在右栏说一句「做 500 米缓冲区」，会**先把选中要素单独成一层**再执行——算子从此能作用于"一部分"而不是整层。
   Esc 先清选区、再清高亮；点空白处也取消选择。
@@ -214,7 +215,16 @@ RecordBatch，是 500 万要素按批流式渲染的关键。连 PostgreSQL / Po
 - **逐步确认**：每一步执行前都会弹窗确认，可点「执行这一步 / 跳过这一步 / 取消任务」；
   下方还能输入补充要求（例如「缓冲区改成 800 米」「只处理当前选区」），模型会先重写
   这一步再执行；改不出来会停下提示，不会按旧参数硬跑。
-- **Agent 设置**：头部唯一的「⚙ Agent 设置」按页签管理模型接口、记忆、技能、工具库和逐步确认开关。技能就是
+- **流程设计**（顶栏「流程设计」，在「Agent 设置」左边；`Ctrl+Shift+F`）：把算子拖进画布连成
+  有向无环图，节点右侧输出口拖线到下游左侧的图层输入口。裁剪 / 相交 / 空间连接这类多输入算子
+  会按参数分别列出输入口（图层 / 掩膜 / 图层 B…），融合 / 合并的「图层组」口可以接多条线；
+  单输入口接到新上游时，旧线自动换成新线。选中节点后在右侧改参数：图层下拉列出当前所有图层，
+  已连线的参数显示「← 来自上游」并锁定；没填的必填数字显示「未填写」，不会悄悄按 0 跑。
+  点「▶ 运行」按拓扑顺序执行，节点右上角实时变绿 / 变橙 / 变红，下方日志逐条列出结果，
+  新图层直接进左栏并定位到地图；右侧「Agent 搭流程」可以一句话生成整张图（真正的 DAG，
+  不是单链），**不会反问图层**：没点名就按当前 / 最近图层补齐，mask 缺省补面图层，生成后仍可手调；
+  没配模型时自动用规则引擎给一条链式初稿。流程可保存成 JSON（`data/flows/`），关窗自动保留上次画布。
+- **Agent 设置**：头部「⚙ Agent 设置」按页签管理模型接口、记忆、技能、工具库和逐步确认开关。技能就是
   根目录 `skills/` 下的 Markdown 卡片，在设置里可以添加、编辑、启用/禁用、删除；
   启用的技能会自动拼进下一次规划提示词（只对模型规划生效）。
 - **工具库管理**：「Agent 设置 → 工具」按矢量/栅格分组列出工具库里的全部算子，支持按
@@ -364,6 +374,8 @@ RecordBatch，是 500 万要素按批流式渲染的关键。连 PostgreSQL / Po
 | 澄清闭环的桌面端接线 | [native/app.py](native/app.py) `_show_clarify` / `_on_clarify_picked` |
 | 新工具：生成 → 预览 → 确认 → 入库 | `native/app.py` `_handle_operator_gen` + `native/dialogs.py` `OperatorDialog` |
 | 工具库管理（停用 / 编辑 / 删除 / 自建分组） | [native/agent_settings.py](native/agent_settings.py) 的「工具」页；分类在 [app/tool_catalog.py](app/tool_catalog.py)，停用状态与自建分组在 [app/tool_prefs.py](app/tool_prefs.py) |
+| 流程设计：画布 / 属性面板 / 运行日志 | [native/flow_design.py](native/flow_design.py) `FlowDesignDialog`（QGraphicsScene 节点图） |
+| 流程 DAG：模型 / 校验 / 执行 / Agent 搭图 | [app/flow.py](app/flow.py) `normalize_flow` / `validate_flow` / `execute_flow` / `design_flow` |
 
 ### Agent 闭环（本次优化重点）
 
@@ -734,6 +746,59 @@ QPainter 在 GL 上要把路径三角化（stencil-and-cover），而 CPU 光栅
 已知边界：栅格仍没有属性表、不能做矢量叠加（误操作会在校验期得到一句中文错误），
 也没有拉伸/伪彩色面板（默认参数写死在 `RasterLayer.style` 里）。
 
+## 渲染后端：CPU 光栅 / GPU（可选）
+
+Agent 设置 →「通用」→ **地图渲染** 里可以在两个后端之间切，切换后地图立刻重画：
+
+| 后端 | 做法 | 什么时候用 |
+| --- | --- | --- |
+| CPU 光栅（默认） | 每层画进 `QImage`，`QPainter` 软件光栅 | 所有常规场景。面和点在 CPU 上最快 |
+| GPU（Qt OpenGL） | 同一套 painter 命令画进离屏 FBO（`QOpenGLPaintDevice`）再读回 `QImage` | 想试显卡加速时；不可用会自动退回 CPU 并说明原因 |
+
+实现上有两个必须知道的细节：
+
+- **GPU 那条路把几何先映射成设备坐标**（`_paint_layer(..., xf=QTransform)`）。
+  GL 的顶点是 float32，而地图的 painter 变换是「比例尺 ~1e6 + 平移 ~1e6」，
+  顶点会落到 1e8 量级、只剩十几像素的分辨率 —— 实测面会被画成一整块实色、
+  线会糊成一大片。改成在 Python 侧（double）映射成 0..1000 的设备坐标、
+  painter 保持单位矩阵就正常了。
+- **GPU 模式下图层渲染改走串行**：GL 上下文只能被一个线程 current，线程池里的
+  临时线程每帧重建上下文比重画还慢。
+
+诚实的结论（`tools/perf_backend.py` 可复现，2026-11 本机实测）：
+改到设备坐标绘制之后，**GPU 与 CPU 基本持平**（纯线要素偶尔略快，面和点慢 0~45%）。
+所以默认是 CPU，这个开关留给「换一台机器/显卡」的场合，不要指望它变快。
+真正的性能杠杆仍然是 1px 笔画宽、包围盒裁剪和流式分块（见上一节）。
+
+## 内存：常驻多少、怎么再压
+
+量法固定：`tools/profile_memory.py <case>`（工作集，取两次读数的较小值）。
+
+| 场景 | 常驻内存 |
+| --- | --- |
+| 空载（窗口建好，没载数据） | ~103 MB |
+| 载入「示例数据」 | ~210 MB |
+| 一个 47 万要素的道路 shp（103 MB 文件） | ~262 MB |
+| 四个 OSM shp 一起（省域，约 2.9M 顶点整层路径） | ~372 MB |
+| 同上 + 低内存模式 | **~200 MB** |
+
+两件事值得记住：
+
+- **空闲时不再为 pandas / geopandas / pyproj 付账**。`import native.app` 以前会顺手
+  把 pandas(62MB)+geopandas+pyproj 全拉进来（~139MB），现在只有真正用到才 import
+  （`app/_lazy.py` 的模块代理）；`pyogrio` 也走 `_lazy.py` 的入口，挡掉它在
+  `_compat` 里对 pandas / geopandas 的探测（要用 `read_dataframe` 时
+  `pyogrio_dataframe()` 会把开关补回去）。
+- **大图层的整层粗路径最吃内存**：省域视图不碰磁盘靠的是把整层读一次、建成
+  QPainterPath 留着（47 万道路 ≈ 1.35M 顶点 ≈ 60MB，四个图层加起来 130MB）。
+  Agent 设置 →「通用」→ **内存 → 低内存模式** 会关掉这个缓存，宽视野每帧按
+  视野重读源文件（四层省域约 6s），常驻内存直接掉到 200MB 上下。
+  单个图层、示例数据、数据库图层不受影响（它们本来就不建整层路径）。
+
+改这些数字之前先跑一遍 `tools/test_memory_budget.py`：它锁的是「结构」——
+启动不许导入那三个重包、`pyogrio` 的 Arrow 入口不许连坐 pandas、低内存模式必须
+真拦住 LOD 缓存。
+
 
 ## 支持的格式
 
@@ -839,6 +904,7 @@ gis-agent/
 ├─ native_app.py                        桌面端入口（原生 Qt 窗口 + 启动画面）
 ├─ native/      纯 Qt 界面层：主窗口（app.py）、地图与渲染管线（mapview.py）、
 │               对话面板（chat.py）、对话框（dialogs.py / agent_settings.py）、
+│               流程设计画布（flow_design.py）、
 │               任务通知（taskcenter.py 的 TaskNotice）、
 │               启动画面（splash.py）、应用图标几何（branding.py）、
 │               记忆管理面板（memory_panel.py）、主题（theme.py）
@@ -851,7 +917,8 @@ gis-agent/
 │               会话与记忆持久化（storage.py / models.py）、
 │               任务调度与事件流（runtime.py）、记忆提取与检索（memory.py）、
 │               大模型接口格式适配（api_formats.py）、连接性测试（conn_test.py）、
-│               @ 图层提及解析（mentions.py）、配置读写（config.py）
+│               @ 图层提及解析（mentions.py）、配置读写（config.py）、
+│               流程 DAG 与执行 / Agent 搭图（flow.py）
 ├─ tools/       验证与性能工具：verify_render（完备性 + 像素比对）、perf_*（耗时分解）、
 │               test_*（回归）、run_regression.py（跑全部回归）、smoke_app（整机冒烟）
 ├─ samples/     内置示例 GeoJSON

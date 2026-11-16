@@ -33,6 +33,11 @@ DEFAULTS = {
     "tools_disabled": [],
     # 桌面端：对话面板宽度（用户拖出来的，记住下次还是这个宽）
     "chat_panel_width": 412,
+    # 地图渲染后端："cpu"（默认，QImage 光栅）/ "gl"（Qt 的 OpenGL 画笔后端）
+    "map_backend": "cpu",
+    # 低内存模式：不建整层 LOD 路径缓存（省 100MB 上下），
+    # 代价是省域视图每次平移都要重读源文件。
+    "low_memory": False,
 }
 
 
@@ -162,6 +167,17 @@ def normalize(cfg: dict) -> dict:
         out["data_tab"] = 1
     else:
         out.pop("data_tab", None)
+    # 地图渲染后端：只认这两个值，别的（手改坏了 / 老配置）一律按 CPU
+    backend = str(out.get("map_backend") or "").strip().lower()
+    if backend == "gl":
+        out["map_backend"] = "gl"
+    else:
+        out.pop("map_backend", None)     # 默认值不写盘
+    # 低内存模式：只留真正的 True，别的（手改成 "false"/1/垃圾）按关闭处理
+    if out.get("low_memory") is True:
+        out["low_memory"] = True
+    else:
+        out.pop("low_memory", None)      # 默认值不写盘
     # 补默认值：
     # · 填了 key → 默认按 DeepSeek 补地址和模型（多数人只贴 key 就想能用）；
     # · Ollama 不需要 key → 只要选了 ollama 格式且没填地址，就给本地默认地址，
@@ -198,8 +214,15 @@ def save_cfg(cfg: dict) -> None:
 
     原子写 + 收紧权限：避免写到一半崩溃留下坏 JSON；密钥文件不该被同机
     其他用户随意读取（Windows 上 chmod 效果有限，但至少不影响正常使用）。
+
+    测试兜底：`GIS_AGENT_PERSIST=0` 的进程（回归脚本）不许改**真实**配置，
+    只有把 `CONFIG` 指到临时目录的测试才写盘。已经被设置面板误写过一次
+    （`map_backend` 被写成 `gl`），这条比事后清理省事。
     """
     cfg = normalize(cfg)
+    if (os.environ.get("GIS_AGENT_PERSIST") == "0"
+            and Path(CONFIG) == DATA / "settings.json"):
+        return
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")

@@ -15,9 +15,9 @@ import math
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
-
+from ._lazy import lazy_module
+pd = lazy_module("pandas")
 def json_safe(obj: Any) -> Any:
     """递归把任意对象转成可被严格 JSON 序列化的结构。"""
     if obj is None:

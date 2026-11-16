@@ -12,16 +12,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import geopandas as gpd
 import numpy as np
-import pandas as pd
-
 try:  # Shapely 2.1+ 才有 ragged array 批量构造；旧版本回退逐个 shape()
     from shapely import GeometryType, from_ragged_array
 except ImportError:  # pragma: no cover - 兼容 shapely 2.0
     GeometryType = None
     from_ragged_array = None
 from shapely.geometry import shape
+
+from ._lazy import lazy_module
+pd = lazy_module("pandas")
+gpd = lazy_module("geopandas")
 
 GDB_SUFFIX = ".gdb"
 

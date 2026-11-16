@@ -12,12 +12,14 @@ import json
 import sys
 from pathlib import Path
 
-import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.features import geometry_mask, geometry_window
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window, from_bounds
+
+from ._lazy import lazy_module
+gpd = lazy_module("geopandas")
 
 
 def _fill_nodata(src, nodata, dtype):

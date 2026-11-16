@@ -274,11 +274,11 @@ QPushButton#ghost {
 QPushButton#ghost:hover { background: #f2efe6; color: #1f1e1d; }
 QPushButton#ghost:disabled { color: #b9b4a8; }
 QPushButton#winCtrl, QPushButton#winClose {
-    padding: 0px; border: none; border-radius: 4px;
-    background: transparent; color: #6f6c64; font-size: 14px;
+    padding: 0px; border: none; border-radius: 7px;
+    background: transparent; color: #6f6c64; font-size: 1px;
 }
-QPushButton#winCtrl:hover { background: #f2efe6; color: #1f1e1d; }
-QPushButton#winClose:hover { background: #d9534f; color: #ffffff; }
+QFrame#winBox { background: transparent; border: none; }
+QFrame#winSep { background: #e7e3d8; border: none; }
 
 QLabel#toolGroup {
     color: #8d897e; font-size: 10px;

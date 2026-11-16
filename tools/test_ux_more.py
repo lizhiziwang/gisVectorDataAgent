@@ -20,6 +20,17 @@ from native.app import MainWindow
 fails = []
 
 
+def _png_size(pixmap) -> int:
+    """把 grab 到的画面压成 PNG 量字节数：空图（只有经纬网）约 7KB，画了图层 100KB+。"""
+    from PySide6.QtCore import QBuffer, QByteArray
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QBuffer.WriteOnly)
+    pixmap.save(buf, "PNG")
+    buf.close()
+    return data.size()
+
+
 def check(name, cond, extra=""):
     print(("  OK  " if cond else "  !!  ") + name + (f": {extra}" if extra else ""))
     if not cond:
@@ -36,7 +47,9 @@ t0 = time.perf_counter()
 while time.perf_counter() - t0 < 20:
     app.processEvents()
     time.sleep(0.01)
-    if len(win.store.layers) >= 2 and win.map._frame is not None and not win.map._has_pending():
+    if (len(win.store.layers) >= 2 and win.map._frame is not None
+            and not win.map._has_pending()
+            and not getattr(win.map, "_vec_busy", False)):
         break
 for _ in range(5):
     app.processEvents()
@@ -117,6 +130,15 @@ win.map.clear_selection()
 
 print("\n[5] 导出当前视图 PNG")
 out = os.path.join(tempfile.gettempdir(), "gis_view_test.png")
+# 异步渲染：等到地图真的画出内容（刚触发重绘时手里还是上一帧的空图）
+t_png = time.perf_counter()
+while time.perf_counter() - t_png < 30:
+    app.processEvents()
+    time.sleep(0.01)
+    if win.map._has_pending() or getattr(win.map, "_vec_busy", False):
+        continue
+    if _png_size(win.map.grab()) > 20000:
+        break
 app_mod.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (out, "PNG"))
 win.export_view()
 app.processEvents()

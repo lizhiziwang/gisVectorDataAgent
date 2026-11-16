@@ -18,13 +18,15 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Callable
 
-import geopandas as gpd
 import numpy as np
-import pandas as pd
 import shapely
-from pyproj import Transformer
 from shapely import make_valid
 from shapely.geometry import box
+
+from ._lazy import lazy_module
+pd = lazy_module("pandas")
+gpd = lazy_module("geopandas")
+pyproj = lazy_module("pyproj")
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -459,7 +461,7 @@ class Store:
             b = [float(v) for v in gdf.total_bounds]
             crs = getattr(gdf, "crs", None)
             if crs is not None and crs.to_epsg() != 4326:
-                t = Transformer.from_crs(crs, 4326, always_xy=True)
+                t = pyproj.Transformer.from_crs(crs, 4326, always_xy=True)
                 b = [float(v) for v in t.transform_bounds(*b, densify_pts=21)]
             p = Path(str(path) + ".bounds.json")
             tmp = p.with_suffix(p.suffix + ".tmp")
@@ -654,7 +656,7 @@ def _lonlat_bounds(gdf: gpd.GeoDataFrame) -> tuple[float, float, float, float]:
             return float(b[0]), float(b[1]), float(b[2]), float(b[3])
         if crs.is_geographic and crs.to_epsg() in (4326, 4490):
             return float(b[0]), float(b[1]), float(b[2]), float(b[3])
-        t = Transformer.from_crs(crs, 4326, always_xy=True)
+        t = pyproj.Transformer.from_crs(crs, 4326, always_xy=True)
         xs, ys = t.transform([b[0], b[2], b[0], b[2]], [b[1], b[1], b[3], b[3]])
         return min(xs), min(ys), max(xs), max(ys)
     except Exception:

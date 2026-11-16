@@ -20,9 +20,11 @@ import os
 import threading
 from pathlib import Path
 
-import geopandas as gpd
 import numpy as np
-from pyproj import CRS, Transformer
+
+from ._lazy import lazy_module
+gpd = lazy_module("geopandas")
+pyproj = lazy_module("pyproj")
 
 #: provider 支持的源文件扩展名。`.gdb` 是文件夹，交给 app.gdb 的专用实现。
 #: `.parquet` 是应用自己的溢出缓存（GeoParquet），pyogrio 没有驱动，
@@ -87,8 +89,8 @@ class VectorProvider:
     def _read_info(self) -> dict:
         if self._is_parquet:
             return self._read_parquet_info()
-        import pyogrio
-
+        from ._lazy import pyogrio_module as _pyogrio_mod
+        pyogrio = _pyogrio_mod()
         kwargs = {}
         if self.layer:
             kwargs["layer"] = self.layer
@@ -276,8 +278,8 @@ class VectorProvider:
             return None
         try:
             if isinstance(value, dict):
-                return CRS.from_json_dict(value)
-            return CRS.from_user_input(value)
+                return pyproj.CRS.from_json_dict(value)
+            return pyproj.CRS.from_user_input(value)
         except Exception:
             return None
 
@@ -297,7 +299,7 @@ class VectorProvider:
             if self.crs.to_epsg() == 4326:
                 self._wgs_bounds = self.bounds
             else:
-                t = Transformer.from_crs(self.crs, 4326, always_xy=True)
+                t = pyproj.Transformer.from_crs(self.crs, 4326, always_xy=True)
                 self._wgs_bounds = tuple(
                     float(v) for v in t.transform_bounds(*self.bounds, densify_pts=21))
         except Exception:
@@ -333,7 +335,7 @@ class VectorProvider:
         if self.crs is None or epsg == 4326:
             return tuple(float(v) for v in bbox4326)
         try:
-            t = Transformer.from_crs(4326, self.crs, always_xy=True)
+            t = pyproj.Transformer.from_crs(4326, self.crs, always_xy=True)
             x0, y0, x1, y1 = (float(v) for v in bbox4326)
             # 四条边各取几个点：投影后的 bbox 不一定是矩形，只取角点会漏边
             xs = [x0 + (x1 - x0) * i / 8 for i in range(9)]
@@ -399,7 +401,8 @@ class VectorProvider:
             return
         try:
             import pyarrow as pa
-            import pyogrio
+            from ._lazy import pyogrio_module as _pyogrio_mod
+            pyogrio = _pyogrio_mod()
             import shapely
         except Exception:
             gdf = self.read_bbox(bbox4326, columns=columns)
@@ -460,7 +463,8 @@ class VectorProvider:
             return
         try:
             import pyarrow as pa
-            import pyogrio
+            from ._lazy import pyogrio_module as _pyogrio_mod
+            pyogrio = _pyogrio_mod()
             import shapely
         except Exception:
             gdf = self.read_bbox(bbox4326, columns=cols or None)
@@ -598,7 +602,8 @@ class VectorProvider:
             return
         try:
             import pyarrow as pa
-            import pyogrio
+            from ._lazy import pyogrio_module as _pyogrio_mod
+            pyogrio = _pyogrio_mod()
         except Exception:  # noqa: BLE001
             return
         opts = {"columns": cols, "batch_size": max(1, int(batch_size))}
@@ -895,8 +900,8 @@ class VectorProvider:
             del table
             self._release_arrow_memory()
         else:
-            import pyogrio
-
+            from ._lazy import pyogrio_dataframe
+            pyogrio = pyogrio_dataframe()
             opts = {"columns": cols, "read_geometry": False}
             if self.layer:
                 opts["layer"] = self.layer
@@ -945,8 +950,8 @@ class VectorProvider:
                 del pf
                 self._release_arrow_memory()
         else:
-            import pyogrio
-
+            from ._lazy import pyogrio_dataframe
+            pyogrio = pyogrio_dataframe()
             opts = {"read_geometry": True, "columns": [],
                     "skip_features": row, "max_features": 1}
             if self.layer:
@@ -1137,7 +1142,7 @@ class VectorProvider:
             pass
         try:
             from pyproj import Transformer
-            return Transformer.from_crs(self.crs, 4326, always_xy=True)
+            return pyproj.Transformer.from_crs(self.crs, 4326, always_xy=True)
         except Exception:
             return None
 
@@ -1197,8 +1202,8 @@ class VectorProvider:
         return shapely.set_coordinates(geoms, np.column_stack([x, y]))
 
     def _read_bbox_raw(self, bbox, columns=None) -> gpd.GeoDataFrame:
-        import pyogrio
-
+        from ._lazy import pyogrio_dataframe
+        pyogrio = pyogrio_dataframe()
         opts = {"bbox": tuple(bbox)}
         if self.layer:
             opts["layer"] = self.layer

@@ -182,3 +182,21 @@ def panel_icon(size: int = 15, color: str = _INK) -> QIcon:
 
     return _icon(size, draw)
 
+
+def flow_icon(size: int = 16, color: str = _INK) -> QIcon:
+    """流程设计：两个上游节点汇到一个下游节点（一张小 DAG）。"""
+    def draw(p: QPainter) -> None:
+        pen = QPen(QColor(color), 1.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        # 连线先画，节点圆压在上面
+        p.drawLine(QPointF(4.6, 5.0), QPointF(11.0, 8.0))
+        p.drawLine(QPointF(4.6, 11.0), QPointF(11.0, 8.0))
+        p.setBrush(QColor(_WARM))
+        p.drawEllipse(QRectF(1.6, 2.6, 4.4, 4.4))
+        p.drawEllipse(QRectF(1.6, 8.6, 4.4, 4.4))
+        p.setBrush(QColor(_WARM_ACTIVE))
+        p.drawEllipse(QRectF(10.0, 5.6, 4.4, 4.4))
+
+    return _icon(size, draw)
+

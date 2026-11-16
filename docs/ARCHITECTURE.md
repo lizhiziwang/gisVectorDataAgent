@@ -408,6 +408,70 @@ GUI 线程                    Worker(QThread)              渲染线程 / 合成
 
 注意图层缓存的键用**图层自己的** `rev`：别的图层重建不该把这张图废掉。
 
+### 3.5.1 渲染后端（CPU 光栅 / GPU）
+
+`native/glraster.py` 提供离屏 GL 画布（`GLTarget`：上下文 + `QOffscreenSurface` +
+FBO + `QOpenGLPaintDevice`），`native/mapview.py` 里的后端状态是模块级的
+（`render_backend()` / `activate_backend()`，`settings.json` 的 `map_backend`）。
+
+| | CPU（默认） | GPU |
+|---|---|---|
+| 画布 | `QImage` + `QPainter` | 离屏 FBO + `QOpenGLPaintDevice` |
+| 变换 | painter 上 `translate(tx,ty)·scale(s)` | painter 单位矩阵，几何由 `QTransform` 映射成设备坐标（`_paint_layer(..., xf=)`） |
+| 图层的并行 | 线程池并行画层 | 强制串行（GL 上下文只能一个线程 current） |
+| 读回 | 无 | 每层 `fbo.toImage()`（ARGB32_Premultiplied，带 dpr） |
+
+三个必须记住的坑：
+
+1. **必须把几何映射成设备坐标**。GL 顶点是 float32；地图的 painter 变换是
+   「比例尺 ~1e6 + 平移 ~1e6」，设备坐标算出来是 1e8 量级 → float32 只剩十几像素
+   分辨率，实测面画成一整块实色、线糊成一大片。`xf.map(path)` 在 double 里做完，
+   painter 保持单位矩阵，输出才和 CPU 一致。
+2. **FBO 是复用的，每层必须清成透明**（`CompositionMode_Source` + `fillRect`）。
+   不清就会把上一层的内容叠进这一层，合成后凭空多出一块实色。
+3. **GL 建的上下文必须和使用它的线程一致**。`_RenderWorker` 是常驻线程，所以
+   目标对象由它懒建、随线程销毁；`probe()` 只在主线程做一次可用性探测（32×32 FBO）。
+
+可用性：建不出上下文（远程桌面 / 无驱动 / offscreen 平台）时 `activate_backend()`
+直接返回 `cpu`，设置面板里 GPU 选项禁用并写出原因；运行期单帧失败会退回 CPU 补画这一帧。
+
+性能（`tools/perf_backend.py`，2026-11 本机）：设备坐标绘制之后 GPU 与 CPU 基本持平
+（线偶尔略快，面/点慢 0~45%）。**不要**把 GPU 当成加速手段——真正的杠杆是 1px 笔宽、
+包围盒裁剪、流式分块和宽视野 LOD 路径缓存。
+
+### 3.5.2 内存：延迟导入与低内存模式
+
+量法：`tools/profile_memory.py <idle|samples|water|roads|two|all> [--no-lod]`，
+读 Windows 工作集，等后台线程安静后取两次较小值。基线（2026-11 本机，1400×880）：
+空载 ~103 MB、示例数据 ~210 MB、47 万道路 ~262 MB、四个 OSM shp ~372 MB。
+
+三处结构性的省内存做法：
+
+1. **重包延迟导入**（`app/_lazy.py`）。`import native.app` 原来会顺带 import
+   pandas(62MB) / geopandas / pyproj，因为 `app/engine.py`、`app/util.py`、
+   `app/io_utils.py` 等在模块级 `import pandas as pd`。现在这些模块用
+   `pd = lazy_module("pandas")` 代理，`__getattr__` 里才真 import；pyproj 的名字
+   改成 `pyproj.Transformer.from_crs(...)` 全限定（不能 `Transformer = pyproj.Transformer`
+   在模块级赋值——那时代理还没绑定）。`tools/test_memory_budget.py` 用子进程锁住
+   「`import native.app` 后 sys.modules 里没有这三个包」。
+2. **pyogrio 不许连坐 pandas/geopandas**。`pyogrio/_compat.py` 在模块级 try/except
+   探测 pandas / geopandas / pyarrow / pyproj，装了就会真 import。我们只用它的
+   Arrow 入口（`open_arrow` / `read_info` / `list_layers`），所以
+   `_lazy.pyogrio_module()` 在 import 期间把 `sys.modules["pandas"|"geopandas"]`
+   设成 `None`（`import` 抛 ImportError 被它当成「没装」），导完还原；真要
+   `read_dataframe()` 时走 `_lazy.pyogrio_dataframe()`，把 `_compat` 和
+   `pyogrio.geopandas` 里的 `HAS_GEOPANDAS` / `PANDAS_GE_*` 开关补回去
+   （两处都要补：后者是 `from ... import` 的副本）。
+3. **低内存模式**（`MapView.set_low_memory()`，设置 →「通用」→ 内存，配置项
+   `low_memory`）。关掉宽视野整层粗路径缓存（`_maybe_start_lod` 直接 return），
+   并把已有的 `sets` 丢掉：四个 OSM 图层的 2.9M 顶点约占 130MB，关掉后
+   ~372MB → ~200MB。代价是宽视野每帧按 bbox 重读源文件（四层省域 ~6s），
+   所以默认关。数据库图层（`provider.live`）和小于 4 万要素的图层本来就不建，不受影响。
+
+流式分块也跟内存有关：`vectorstream.STREAM_CHUNK_FEATURES = 1024`
+（原来是 4096）。一帧的峰值 ≈ 一个分块的几何 + 路径，1024 比 4096 省下的峰值
+在四个 shp 的实测里是 40MB 上下，代价只是多一点分块开销。
+
 ### 3.6 画笔与坐标
 
 所有在**世界坐标变换**下使用的画笔必须 `setCosmetic(True)`，
@@ -723,6 +787,8 @@ run_agent(): 逐步执行，产出步骤卡片数据
 .venv\Scripts\python.exe tools\test_online_tiles_parallel.py  # 在线瓦片并发下载（并发度/耗时/落位/取消/失败/缓存）
 .venv\Scripts\python.exe tools\test_db_conn.py              # 数据库连接：配置/假驱动取数/连接树/双击加图层/页签
 .venv\Scripts\python.exe tools\test_db_provider.py          # 按视野取数：SQL 形状/1 万一批/探测/拾取/会话描述
+.venv\Scripts\python.exe tools\test_render_backend.py       # CPU/GPU 后端：配置/切换/设备坐标绘制等价性/设置面板
+.venv\Scripts\python.exe tools\test_memory_budget.py        # 内存：启动不导入 pandas/geopandas/pyproj、pyogrio 不连坐、低内存模式
 .venv\Scripts\python.exe tools\test_tool_manage.py           # 工具库管理（启用/停用/自定义工具编辑）
 .venv\Scripts\python.exe tools\smoke_app.py         # 整机冒烟 + 截图
 ```
