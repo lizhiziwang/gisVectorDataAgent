@@ -70,7 +70,7 @@ def main() -> int:
     print("[1] 工具栏按钮")
     buttons = [b for b in win.findChildren(type(win.compare_btn))
                if b.objectName() == "mapCtrl"]
-    check("地图按钮数量", len(buttons), 4)
+    check("地图按钮数量", len(buttons), 5)
     check("对比按钮可勾选", win.compare_btn.isCheckable(), True)
     check("对比按钮文字", win.compare_btn.text(), "◫")
 

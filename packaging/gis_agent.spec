@@ -62,7 +62,7 @@ from PyInstaller.utils.hooks import collect_submodules  # noqa: E402
 VENDOR = ROOT / "vendor"
 sys.path.insert(0, str(VENDOR))
 
-hiddenimports = []
+hiddenimports = ["PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets"]
 for pkg in ("rasterio", "pyproj", "shapely", "geopandas", "pyogrio"):
     hiddenimports += [m for m in collect_submodules(pkg) if ".tests" not in m and ".testing" not in m]
 

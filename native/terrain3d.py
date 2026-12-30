@@ -1,0 +1,636 @@
+"""三维场景数据层：DEM → 地形三角网，可见图层 → 正射贴图。
+
+这一层刻意不碰 OpenGL / QOpenGLWidget，只产出 numpy 网格和 QImage，
+方便单测（`tools/test_terrain3d.py`）也方便以后换渲染后端。
+
+坐标约定
+--------
+* 地形平面坐标用**局部米制**：以东、北方向为轴，范围中心为原点。
+  经纬度直接当米的误差在 20 km 尺度上约千分之几，够用且不依赖 pyproj；
+  以后要严格贴合 ArcGIS Pro，只需替换 `_local_axes()` 里的换算。
+* 高程直接取 DEM 原始值（默认米），垂直夸张在生成顶点时乘上去；
+  法线也按夸张后的高度重算，否则山体看着像「贴上去的阴影」。
+* 贴图 UV：u 向东、v 向北，和 QImage 的「上北下南」相反，
+  上传纹理时由渲染层统一翻转（`Map3DView`），这里只存正射图。
+
+ArcGIS Pro 的三维场景 = 地面（elevation surface）+ 叠在其上的 2D 符号化图层。
+所以这里的贴图不是截屏，而是按图层顺序重新画一遍：栅格按 `app.raster.read_window`
+抽取，矢量按图层样式（`app.layer_style`）画到透明底图上；DEM 自己作为高程源
+不参与贴图（除非它不是那层被选中做地形的栅格），避免把灰度高程图糊在山体上。
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath,
+                           QPen, QTransform)
+
+from app.layer_style import geom_kind, resolve_vector_style
+from app.raster import read_window
+
+from .rasterview import _build_rgba
+
+#: 纬度方向每度约多少米；经度方向要乘 cos(lat)
+M_PER_DEG_LAT = 110540.0
+M_PER_DEG_LON = 111320.0
+
+#: 三维视图里贴图/网格的默认分辨率。贴图 1024 在 1440 宽窗口上约 1.4x 采样，
+#: 再往上加只增加 CPU 构图时间，看不出差别。
+DEFAULT_TERRAIN_GRID = 256
+DEFAULT_DRAPE_SIZE = 1024
+#: 单次重建最多在矢量贴图上花多久：大图层按视口取数也可能超时，
+#: 宁可先显示已画的部分，也不能把「切到三维」变成一次几秒的冻结。
+DEFAULT_VECTOR_BUDGET = 2.0
+
+
+# --------------------------------------------------------------------------- 坐标
+def meters_per_deg_lon(lat: float) -> float:
+    return M_PER_DEG_LON * max(0.05, math.cos(math.radians(lat)))
+
+
+def local_span(extent: tuple) -> tuple[float, float]:
+    """经纬度范围对应的局部米制尺寸 (东西, 南北)。"""
+    x0, y0, x1, y1 = extent
+    lat = 0.5 * (y0 + y1)
+    return ((x1 - x0) * meters_per_deg_lon(lat),
+            (y1 - y0) * M_PER_DEG_LAT)
+
+
+def _local_axes(extent: tuple, nx: int, ny: int):
+    """范围 → 以中心为原点的局部米制轴（各 n 个采样起点）。"""
+    x0, y0, x1, y1 = extent
+    lat0 = 0.5 * (y0 + y1)
+    lon0 = 0.5 * (x0 + x1)
+    mx = meters_per_deg_lon(lat0)
+    xs = (np.linspace(x0, x1, nx) - lon0) * mx
+    ys = (np.linspace(y0, y1, ny) - lat0) * M_PER_DEG_LAT
+    return xs, ys
+
+
+def drape_size(extent: tuple, long_side: int = DEFAULT_DRAPE_SIZE) -> tuple[int, int]:
+    """贴图像素尺寸：长边取 long_side，短边按局部米制比例。"""
+    wm, hm = local_span(extent)
+    if wm <= 0 or hm <= 0:
+        return (long_side, long_side)
+    long_side = max(64, int(long_side))
+    if wm >= hm:
+        return (long_side, max(64, int(round(long_side * hm / wm))))
+    return (max(64, int(round(long_side * wm / hm))), long_side)
+
+
+# --------------------------------------------------------------------------- 地形
+def _clean_heights(arr: np.ndarray, nodata) -> np.ndarray:
+    """转成 float64 并把 nodata/NaN 补成有效高度（先邻域扩散，再均值兜底）。"""
+    h = np.asarray(arr, dtype=np.float64)
+    valid = np.isfinite(h)
+    if nodata is not None and not (isinstance(nodata, float) and math.isnan(nodata)):
+        try:
+            valid &= h != float(nodata)
+        except (TypeError, ValueError):
+            pass
+    if valid.all():
+        return h
+    if not valid.any():
+        return np.zeros_like(h)
+    out = np.where(valid, h, np.nan)
+    # 邻域扩散：DEM 的 nodata 往往只在边缘/小黑块，迭代几次就能填上，
+    # 比整幅插值便宜且不会引入 new scipy 依赖。
+    for _ in range(4):
+        missing = ~np.isfinite(out)
+        if not missing.any():
+            break
+        acc = np.zeros_like(out)
+        cnt = np.zeros_like(out)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1),
+                       (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            sh = np.full_like(out, np.nan)
+            ys = slice(max(0, dy), out.shape[0] + min(0, dy))
+            xs = slice(max(0, dx), out.shape[1] + min(0, dx))
+            yd = slice(max(0, -dy), out.shape[0] + min(0, -dy))
+            xd = slice(max(0, -dx), out.shape[1] + min(0, -dx))
+            sh[yd, xd] = out[ys, xs]
+            ok = np.isfinite(sh)
+            acc[ok] += sh[ok]
+            cnt[ok] += 1
+        fill = missing & (cnt > 0)
+        out[fill] = acc[fill] / cnt[fill]
+    mean = float(np.nanmean(out)) if np.isfinite(out).any() else 0.0
+    out[~np.isfinite(out)] = mean
+    return out
+
+
+@dataclass
+class Terrain:
+    """一块规则网格地形。`h` 与 `x`/`y` 一一对应，行优先（y 向南→北递增）。"""
+
+    extent: tuple
+    x: np.ndarray
+    y: np.ndarray
+    h: np.ndarray
+    has_dem: bool = True
+    source_name: str = ""
+    layer_id: str = ""
+
+    # ---------------------------------------------------------------- 属性
+    @property
+    def nx(self) -> int:
+        return int(self.x.size)
+
+    @property
+    def ny(self) -> int:
+        return int(self.y.size)
+
+    @property
+    def zmin(self) -> float:
+        return float(np.min(self.h))
+
+    @property
+    def zmax(self) -> float:
+        return float(np.max(self.h))
+
+    @property
+    def center(self) -> np.ndarray:
+        return np.array([0.0, 0.0, 0.5 * (self.zmin + self.zmax)], dtype=np.float64)
+
+    @property
+    def radius(self) -> float:
+        """以原点为中心、覆盖整块地形（含高程）的包围球半径。"""
+        dx = float(np.max(np.abs(self.x))) if self.x.size else 0.0
+        dy = float(np.max(np.abs(self.y))) if self.y.size else 0.0
+        dz = 0.5 * (self.zmax - self.zmin)
+        return max(1.0, math.sqrt(dx * dx + dy * dy + dz * dz))
+
+    # ---------------------------------------------------------------- 网格
+    def mesh(self, exaggeration: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+        """(顶点, 索引)。顶点 9 float：pos3 + normal3 + uv2 + 归一化高程1。"""
+        ex = max(0.05, float(exaggeration))
+        z = self.h * ex
+        dzdx = np.gradient(z, self.x, axis=1)
+        dzdy = np.gradient(z, self.y, axis=0)
+        n = np.empty(z.shape + (3,), dtype=np.float64)
+        n[..., 0] = -dzdx
+        n[..., 1] = -dzdy
+        n[..., 2] = 1.0
+        n /= np.linalg.norm(n, axis=-1, keepdims=True)
+
+        X, Y = np.meshgrid(self.x, self.y)
+        zr = self.zmax - self.zmin
+        if zr > 1e-9 and self.has_dem:
+            hn = (self.h - self.zmin) / zr
+        else:
+            hn = np.zeros_like(self.h)
+        x0, x1 = float(self.x[0]), float(self.x[-1])
+        y0, y1 = float(self.y[0]), float(self.y[-1])
+        u = np.zeros_like(X) if abs(x1 - x0) < 1e-9 else (X - x0) / (x1 - x0)
+        v = np.zeros_like(Y) if abs(y1 - y0) < 1e-9 else (Y - y0) / (y1 - y0)
+
+        verts = np.empty(z.shape + (9,), dtype=np.float32)
+        verts[..., 0] = X
+        verts[..., 1] = Y
+        verts[..., 2] = z
+        verts[..., 3:6] = n
+        verts[..., 6] = u
+        verts[..., 7] = v
+        verts[..., 8] = hn
+        verts = verts.reshape(-1, 9)
+
+        nx, ny = self.nx, self.ny
+        ii = np.arange(ny - 1, dtype=np.int64)[:, None]
+        jj = np.arange(nx - 1, dtype=np.int64)[None, :]
+        a = ii * nx + jj
+        b = a + 1
+        c = a + nx
+        d = c + 1
+        # CCW（从上方看）：(a,b,c) + (b,d,c)
+        idx = np.empty((ny - 1, nx - 1, 6), dtype=np.uint32)
+        idx[..., 0] = a
+        idx[..., 1] = b
+        idx[..., 2] = c
+        idx[..., 3] = b
+        idx[..., 4] = d
+        idx[..., 5] = c
+        return verts, idx.reshape(-1)
+
+
+def _flat_terrain(extent: tuple, n: int = 128) -> Terrain:
+    xs, ys = _local_axes(extent, n, n)
+    h = np.zeros((ys.size, xs.size), dtype=np.float64)
+    return Terrain(extent=extent, x=xs, y=ys, h=h, has_dem=False)
+
+
+def build_terrain(layer, extent: tuple, grid: int = DEFAULT_TERRAIN_GRID) -> Terrain | None:
+    """从 DEM 栅格抽取规则网格。失败返回 None（调用方退回平地）。"""
+    if layer is None:
+        return None
+    grid = max(16, int(grid))
+    try:
+        got = read_window(layer, extent, grid, grid, bands=[1],
+                          resampling="bilinear")
+    except Exception:  # noqa: BLE001  栅格坏了不能让三维功能整体不可用
+        return None
+    if got is None:
+        return None
+    arr, actual = got
+    if arr is None or arr.size == 0:
+        return None
+    h = _clean_heights(arr[0], getattr(getattr(layer, "info", None), "nodata", None))
+    if h.shape != (grid, grid):
+        # 少数驱动返回的尺寸和 out_shape 不一致：直接按实际尺寸建网格，
+        # 坐标轴仍覆盖实际范围，避免拉伸错位。
+        ny, nx = h.shape
+        gy, gx = ny, nx
+    else:
+        gx = gy = grid
+    xs, ys = _local_axes(tuple(actual), gx, gy)
+    return Terrain(extent=tuple(actual), x=xs, y=ys, h=h, has_dem=True,
+                   source_name=str(getattr(layer, "name", "") or ""),
+                   layer_id=str(getattr(layer, "id", "") or ""))
+
+
+# --------------------------------------------------------------------------- 选源
+def _layer_bounds(lay):
+    try:
+        b = (lay.info.bounds if getattr(lay, "is_raster", False)
+             else (lay.meta() or {}).get("bounds"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not b or len(b) != 4:
+        return None
+    x0, y0, x1, y1 = [float(v) for v in b]
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _union_bounds(layers):
+    boxes = [b for b in (_layer_bounds(l) for l in layers) if b is not None]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def pick_dem_layer(layers) -> object | None:
+    """在可见栅格里挑最像高程源的一层。
+
+    ArcGIS Pro 里 DEM 是单独指定为 elevation source 的；这里没有显式配置时
+    用规则猜：单波段、浮点、名字带 DEM/高程/地形 的优先，最上层优先。
+    三波段影像绝不会被当高程，否则立体地形会变成「按红色波段隆起」的怪东西。
+    """
+    best = None
+    best_score = -10**9
+    for i, lay in enumerate(layers):
+        if not getattr(lay, "is_raster", False):
+            continue
+        info = getattr(lay, "info", None)
+        if info is None or int(getattr(info, "bands", 0) or 0) != 1:
+            continue
+        if getattr(lay, "online", None):
+            continue
+        name = str(getattr(lay, "name", "") or "").lower()
+        dtype = " ".join(str(d).lower() for d in (getattr(info, "dtypes", None) or []))
+        score = 0
+        if any(k in name for k in ("dem", "dtm", "dsm", "高程", "地形", "elev", "terrain")):
+            score += 6
+        # 派生栅格（坡度/坡向/山体阴影/植被指数）同样是单波段浮点，但绝不能当高程源
+        if any(k in name for k in ("hillshade", "slope", "aspect", "ndvi", "ndwi",
+                                   "ndbi", "坡度", "坡向", "阴影", "指数")):
+            score -= 12
+        if "float" in dtype:
+            score += 4
+        elif "int" in dtype:
+            score -= 2
+        if "u8" in dtype or "uint8" in dtype or "byte" in dtype:
+            score -= 3
+        # 同分时选图层栈更靠上的（列表顺序 = 自下而上）
+        score = score * 100 + i
+        if score > best_score:
+            best_score = score
+            best = lay
+    if best is not None and best_score >= 0:
+        return best
+    return None
+
+
+# --------------------------------------------------------------------------- 贴图
+def _raster_qimage(layer, arr: np.ndarray) -> QImage | None:
+    try:
+        rgba = _build_rgba(layer, arr)
+    except Exception:  # noqa: BLE001
+        return None
+    if rgba is None or rgba.size == 0:
+        return None
+    h, w = rgba.shape[:2]
+    data = np.ascontiguousarray(rgba)
+    img = QImage(data.data, w, h, w * 4, QImage.Format_RGBA8888)
+    return img.copy()
+
+
+def _overlap(a, b) -> bool:
+    return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+
+def _draw_raster(p: QPainter, lay, extent, w: int, h: int) -> None:
+    if getattr(lay, "online", None):
+        return
+    b = _layer_bounds(lay)
+    if b is None or not _overlap(b, extent):
+        return
+    style = getattr(lay, "style", None) or {}
+    info = getattr(lay, "info", None)
+    bands_n = int(getattr(info, "bands", 1) or 1)
+    mode = str(style.get("mode") or ("rgb" if bands_n >= 3 else "gray")).lower()
+    if mode == "rgb" and bands_n >= 3:
+        bands = [1, 2, 3]
+    else:
+        bands = [1]
+    resampling = str(style.get("resampling") or "bilinear")
+    got = read_window(lay, extent, w, h, bands=bands, resampling=resampling)
+    if got is None:
+        return
+    arr, actual = got
+    img = _raster_qimage(lay, arr)
+    if img is None:
+        return
+    x0, y0, x1, y1 = extent
+    ax0, ay0, ax1, ay1 = [float(v) for v in actual]
+    if x1 <= x0 or y1 <= y0:
+        return
+    rect = QRectF((ax0 - x0) / (x1 - x0) * w,
+                  (y1 - ay1) / (y1 - y0) * h,
+                  (ax1 - ax0) / (x1 - x0) * w,
+                  (ay1 - ay0) / (y1 - y0) * h)
+    p.save()
+    op = style.get("opacity", 1.0)
+    p.setOpacity(1.0 if op is None else max(0.0, min(1.0, float(op))))
+    p.drawImage(rect, img)
+    p.restore()
+
+
+def _iter_geoms(lay, extent, tol: float, deadline: float):
+    """按视口产出图层几何（经纬度）。源文件走 provider 的 bbox 流式读取。"""
+    provider = None
+    try:
+        provider = getattr(lay, "provider", None)
+    except Exception:  # noqa: BLE001
+        provider = None
+    if provider is not None and hasattr(provider, "iter_bbox"):
+        try:
+            for batch in provider.iter_bbox(extent, simplify_tol=tol):
+                if time.monotonic() > deadline:
+                    return
+                for g in batch:
+                    yield g
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        gdf = lay.gdf
+    except Exception:  # noqa: BLE001
+        return
+    try:
+        geoms = gdf.geometry
+    except Exception:  # noqa: BLE001
+        return
+    x0, y0, x1, y1 = extent
+    for g in geoms:
+        if time.monotonic() > deadline:
+            return
+        if g is None or g.is_empty:
+            continue
+        try:
+            gb = g.bounds
+        except Exception:  # noqa: BLE001
+            continue
+        if gb[2] < x0 or gb[0] > x1 or gb[3] < y0 or gb[1] > y1:
+            continue
+        try:
+            yield g.simplify(tol, preserve_topology=False) if tol > 0 else g
+        except Exception:  # noqa: BLE001
+            yield g
+
+
+def _pen(style: dict, scale: float, color_key: str, opacity_key: str):
+    c = QColor(str(style.get(color_key) or "#2f6fed"))
+    c.setAlphaF(max(0.0, min(1.0, float(style.get(opacity_key, 100)) / 100.0)))
+    pen = QPen(c)
+    pen.setCosmetic(True)
+    pen.setWidthF(max(0.5, float(style.get("stroke_width", 1.0) or 1.0)) * scale)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    return pen
+
+
+def _add_ring(path: QPainterPath, coords) -> None:
+    first = True
+    for x, y, *_ in coords:
+        if first:
+            path.moveTo(x, y)
+            first = False
+        else:
+            path.lineTo(x, y)
+    path.closeSubpath()
+
+
+def _draw_vector(p: QPainter, lay, extent, w: int, h: int, deadline: float) -> None:
+    geom_type = ""
+    try:
+        geom_type = str((lay.meta() or {}).get("geomType") or "")
+    except Exception:  # noqa: BLE001
+        geom_type = ""
+    style = resolve_vector_style(getattr(lay, "op", "") or "",
+                                 getattr(lay, "color", None) or "#2f6fed",
+                                 getattr(lay, "style", None), geom_type)
+    kind = geom_kind(geom_type)
+    x0, y0, x1, y1 = extent
+    if x1 <= x0 or y1 <= y0:
+        return
+    scale = max(w, h) / 1024.0
+    sx = w / (x1 - x0)
+    sy = -h / (y1 - y0)
+    world = QTransform(sx, 0.0, 0.0, sy, -x0 * sx, y1 * -sy)
+    tol = 0.8 * max(x1 - x0, y1 - y0) / max(w, h)
+    pen = _pen(style, scale, "stroke_color", "stroke_opacity")
+    fill_c = QColor(str(style.get("fill_color") or "#2f6fed"))
+    fill_c.setAlphaF(max(0.0, min(1.0, float(style.get("fill_opacity", 14)) / 100.0)))
+    brush = QBrush(fill_c)
+    point_c = QColor(str(style.get("point_color") or style.get("fill_color") or "#2f6fed"))
+    point_c.setAlphaF(max(0.0, min(1.0, float(style.get("stroke_opacity", 100)) / 100.0)))
+    pr = max(1.0, float(style.get("point_size", 6.8) or 6.8) * scale * 0.5)
+
+    p.save()
+    qp_count = 0
+    try:
+        for g in _iter_geoms(lay, extent, tol, deadline):
+            if g is None or g.is_empty:
+                continue
+            gkind = geom_kind(g.geom_type)
+            if gkind == "point":
+                # 点按设备像素画，不受世界变换的缩放影响
+                p.save()
+                p.resetTransform()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(point_c))
+                geoms = (list(g.geoms)
+                         if hasattr(g, "geoms")
+                         and g.geom_type.startswith("Multi") else [g])
+                for pt in geoms:
+                    if pt is None or pt.is_empty:
+                        continue
+                    px = (pt.x - x0) / (x1 - x0) * w
+                    py = (y1 - pt.y) / (y1 - y0) * h
+                    p.drawEllipse(QRectF(px - pr, py - pr, pr * 2, pr * 2))
+                p.restore()
+                qp_count += 1
+                continue
+            p.save()
+            p.setTransform(world)
+            if gkind == "line":
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(pen)
+                path = QPainterPath()
+                parts = list(g.geoms) if hasattr(g, "geoms") else [g]
+                for part in parts:
+                    if part is None or part.is_empty:
+                        continue
+                    coords = part.coords
+                    first = True
+                    for x, y, *_ in coords:
+                        if first:
+                            path.moveTo(x, y)
+                            first = False
+                        else:
+                            path.lineTo(x, y)
+                p.drawPath(path)
+            else:
+                path = QPainterPath()
+                path.setFillRule(Qt.FillRule.OddEvenFill)
+                parts = list(g.geoms) if hasattr(g, "geoms") else [g]
+                for part in parts:
+                    if part is None or part.is_empty:
+                        continue
+                    _add_ring(path, part.exterior.coords)
+                    for ring in part.interiors:
+                        _add_ring(path, ring.coords)
+                p.setBrush(brush)
+                p.setPen(pen if pen.color().alpha() > 0 else Qt.PenStyle.NoPen)
+                p.drawPath(path)
+            p.restore()
+            qp_count += 1
+    finally:
+        p.restore()
+
+
+# --------------------------------------------------------------------------- 构图
+def render_drape(layers, extent: tuple, long_side: int = DEFAULT_DRAPE_SIZE,
+                 exclude_id: str | None = None,
+                 budget: float = DEFAULT_VECTOR_BUDGET) -> tuple[QImage, tuple[int, int]]:
+    """把可见图层按顺序画成正射贴图（透明底）。返回 (图, (宽, 高))。"""
+    w, h = drape_size(extent, long_side)
+    img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    if not layers:
+        return img, (w, h)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, False)
+    started = time.monotonic()
+    try:
+        for lay in layers:
+            if exclude_id and str(getattr(lay, "id", "")) == str(exclude_id):
+                continue
+            left = budget - (time.monotonic() - started)
+            if left <= 0:
+                break
+            try:
+                if getattr(lay, "is_raster", False):
+                    _draw_raster(p, lay, extent, w, h)
+                else:
+                    _draw_vector(p, lay, extent, w, h, time.monotonic() + left)
+            except Exception:  # noqa: BLE001  单层失败不能把整张贴图弄没
+                continue
+    finally:
+        p.end()
+    return img, (w, h)
+
+
+# --------------------------------------------------------------------------- 场景
+@dataclass
+class SceneModel:
+    """一次三维重建的全部产物。渲染层只认这个对象。"""
+
+    extent: tuple
+    terrain: Terrain
+    drape: QImage | None
+    drape_size: tuple[int, int]
+    dem_layer_id: str
+    dem_name: str
+    visible_ids: tuple[str, ...]
+    title: str = ""
+
+    @property
+    def has_drape(self) -> bool:
+        return self.drape is not None and not self.drape.isNull()
+
+
+def build_scene(layers, visible: dict | None = None,
+                fallback_extent: tuple | None = None,
+                terrain_grid: int = DEFAULT_TERRAIN_GRID,
+                drape_long_side: int = DEFAULT_DRAPE_SIZE,
+                vector_budget: float = DEFAULT_VECTOR_BUDGET) -> SceneModel | None:
+    """根据可见图层构建三维场景。
+
+    · 有 DEM：地形起伏 + 其余可见图层作为贴图；
+    · 没有 DEM：优先用调用方给的当前二维视野（fallback_extent），没有视野时用所有
+      可见图层的范围做一块平地（类似 ArcGIS Pro 的「无高程源的 3D 场景」）；
+    · 什么都没有但给定了 fallback_extent：一块空平地（让用户至少看到相机视角）。
+    """
+    visible = dict(visible or {})
+    vis = [l for l in (layers or []) if visible.get(getattr(l, "id", ""), True)]
+    dem = pick_dem_layer(vis)
+    extent = None
+    if dem is not None:
+        extent = _layer_bounds(dem)
+    if extent is None and fallback_extent is not None:
+        fb = tuple(float(v) for v in fallback_extent)
+        if len(fb) == 4 and fb[2] > fb[0] and fb[3] > fb[1]:
+            extent = fb
+    if extent is None:
+        extent = _union_bounds(vis)
+    if extent is None:
+        return None
+    x0, y0, x1, y1 = extent
+    if not all(math.isfinite(v) for v in extent) or x1 <= x0 or y1 <= y0:
+        return None
+
+    terrain = build_terrain(dem, extent, terrain_grid) if dem is not None else None
+    if terrain is None:
+        terrain = _flat_terrain(extent, max(16, min(128, int(terrain_grid))))
+        dem = None
+    try:
+        drape, ds = render_drape(vis, terrain.extent, drape_long_side,
+                                 exclude_id=getattr(dem, "id", None) if dem else None,
+                                 budget=vector_budget)
+    except Exception:  # noqa: BLE001
+        drape, ds = None, (0, 0)
+    if drape is not None and drape.isNull():
+        drape = None
+    title = str(getattr(dem, "name", "") or "") if dem is not None else ""
+    return SceneModel(
+        extent=terrain.extent,
+        terrain=terrain,
+        drape=drape,
+        drape_size=ds,
+        dem_layer_id=str(getattr(dem, "id", "") or ""),
+        dem_name=title,
+        visible_ids=tuple(str(getattr(l, "id", "")) for l in vis),
+        title=title,
+    )

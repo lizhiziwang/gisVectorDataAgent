@@ -52,6 +52,8 @@ gis-agent/
 │   ├── agent_settings.py    Agent 设置窗口（模型 / 记忆 / 技能 / 工具库 / 逐步确认 / 平台六个页签）
 │   ├── platform_page.py     平台管理页：概览 / 智能体 / 模型 / 知识库 / 工具与 MCP / 技能 / 远控 / 监控 / 安全
 │   ├── rasterview.py        独立栅格渲染管线（RasterViewPort / 线程 / 缓存 / 拉伸）
+│   ├── terrain3d.py         三维数据层：DEM 挑选、地形网格、正射贴图（不依赖 GL，可无头测试）
+│   ├── mapview3d.py         三维场景：QOpenGLWidget + GL 3.3 Core，地形网格 / 贴图 / 光照 / 轨道相机
 │   ├── proj.py              两条管线共用的 Web Mercator 投影函数
 │   ├── chat.py              对话面板：对话/轨迹、任务胶囊、工具状态、模型选择器、统计、计划卡、步骤卡片
 │   ├── workspace.py         左栏工作区：gis-agent → 未分组 → 会话 / 会话图层引用
@@ -687,6 +689,26 @@ shapely.from_wkb → pyproj 转 WGS84 → vectorstream.paint_stream_layer 边拉
   `_wkb_geoms()` 统一转 bytes 并按行剔掉 NULL/坏 WKB —— 否则渲染线程吞掉异常，
   用户看到的是「图层加进来了、屏幕上一片空白」。
 - 密码不进日志/聊天：`describe()` 只回 `user@host:port/db`，界面上默认 `QLineEdit.Password`。
+
+### 3.11 三维场景（`native/terrain3d.py` + `native/mapview3d.py`）
+
+三维和二维是**两条独立的渲染路径**，共用图层对象，不共用画布：
+
+- `Map3DView` 是 `QOpenGLWidget`，首次点 `3D` 才创建，没 OpenGL 时通过 `glFailed`
+  退回二维并提示；二维的 `MapView` 和它的渲染线程完全不受影响。
+- `terrain3d.py` 不 import OpenGL：`build_scene(layers, visible, fallback_extent)` 负责
+  挑 DEM、建 256×256 网格、把可见栅格/矢量画成 1024 级 `QImage` 贴图。这样这层可以在
+  `QT_QPA_PLATFORM=offscreen` 下做回归（`tools/test_terrain3d.py`），GL 只负责上传和画。
+- 网格顶点 = 位置(3) + 法线(3) + UV(2) + 归一化高程(1)，9 个 float；三角形在 CPU 侧
+  展开后用 `glDrawArrays` 画（PySide6 6.12 的 `glDrawElements` / `setUniformValue`
+  float 重载都有问题，代码里对 float/int uniform 统一走 `glUniform1f/1i`）。
+- 着色器：地形走高程色带 + 影像贴图的 mix、半球环境光 + 太阳漫反射、指数雾；天空是
+  一个全屏三角形，地平线上下分别做渐变。另铺一块 22 倍半径的地面接住视线，避免地形
+  悬空。
+- 相机是轨道式：`target / yaw / pitch / distance`，透视矩阵在 `paintGL` 里算。左键平移、
+  右键旋转、滚轮缩放、双击复位，向上对齐 ArcGIS Pro 的 Scene 操作习惯。
+- 贴图只覆盖 DEM 范围；DEM 自己不作为贴图源重复叠一遍。当前没有做异步构建、阴影贴图、
+  点 billboard、按字段拉伸、三维标注和在线底图烘焙；这些都在 README 的已知边界里写明。
 
 ---
 

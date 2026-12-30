@@ -1220,6 +1220,11 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
+            if getattr(self, "map3d", None) is not None:
+                self.map3d.shutdown()
+        except Exception:
+            pass
+        try:
             if getattr(self, "db_panel", None) is not None:
                 self.db_panel.stop()      # 还在读表的线程下一批就退出
         except Exception:
@@ -1293,6 +1298,11 @@ class MainWindow(QMainWindow):
             pass
         try:
             self.map.shutdown()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "map3d", None) is not None:
+                self.map3d.shutdown()
         except Exception:
             pass
         try:
@@ -1774,11 +1784,18 @@ class MainWindow(QMainWindow):
         self.map.mapMenu.connect(self._map_menu)
         self.map.overviewNeeded.connect(self._on_overview_needed)
         self.map_compare = MapCompareWidget(self.map, card)
-        grid.addWidget(self.map_compare, 0, 0)
+        # 2D / 3D 共用同一块地图区：三维控件首次点开时再创建，
+        # 没装 OpenGL 或只是跑回归测试时不会白白建上下文。
+        self.map_stack = QStackedWidget(card)
+        self.map_stack.setObjectName("mapStack")
+        self.map_stack.addWidget(self.map_compare)
+        self.map3d = None
+        self.map3d_active = False
+        grid.addWidget(self.map_stack, 0, 0)
 
         # 任务通知：漂浮在地图顶部中央，不占右栏高度。
         # 保留 task_center 别名，兼容旧测试/外部调用（它不是右侧那个旧面板）。
-        self.task_notice = TaskNotice(snapshot=self.tasks.snapshot, parent=self.map)
+        self.task_notice = TaskNotice(snapshot=self.tasks.snapshot, parent=self.map_stack)
         self.task_notice.cancel_requested.connect(self._cancel_task)
         self.task_notice.retry_requested.connect(self._retry_task)
         self.task_notice.log_requested.connect(self._show_task_log)
@@ -1788,9 +1805,9 @@ class MainWindow(QMainWindow):
         zl = QVBoxLayout(zoom)
         zl.setContentsMargins(12, 12, 12, 12)
         zl.setSpacing(6)
-        for text, tip, fn in (("+", "放大", lambda: self.map.zoom_by(1)),
-                              ("−", "缩小", lambda: self.map.zoom_by(-1)),
-                              ("⤢", "全图", self.map.fit_all)):
+        for text, tip, fn in (("+", "放大", lambda: self._map_zoom(1)),
+                              ("−", "缩小", lambda: self._map_zoom(-1)),
+                              ("⤢", "全图", self._map_fit)):
             b = QPushButton(text)
             b.setObjectName("mapCtrl")
             b.setFixedSize(30, 30)
@@ -1806,6 +1823,14 @@ class MainWindow(QMainWindow):
         self.compare_btn.setCursor(Qt.PointingHandCursor)
         self.compare_btn.clicked.connect(self.toggle_map_compare)
         zl.addWidget(self.compare_btn, 0, Qt.AlignRight)
+        self.btn3d = QPushButton("3D")
+        self.btn3d.setObjectName("mapCtrl")
+        self.btn3d.setFixedSize(30, 30)
+        self.btn3d.setCheckable(True)
+        self.btn3d.setToolTip("三维场景（ArcGIS Pro 风格）")
+        self.btn3d.setCursor(Qt.PointingHandCursor)
+        self.btn3d.clicked.connect(self.toggle_3d)
+        zl.addWidget(self.btn3d, 0, Qt.AlignRight)
         zl.addStretch(1)
         grid.addWidget(zoom, 0, 0, Qt.AlignTop | Qt.AlignRight)
 
@@ -1862,8 +1887,112 @@ class MainWindow(QMainWindow):
         grid.addWidget(iwrap, 0, 0, Qt.AlignBottom | Qt.AlignRight)
         return card
 
+    def _map_zoom(self, dz: float) -> None:
+        """地图上的 +/− 按钮：当前是三维就驱动三维相机，否则走二维缩放。"""
+        if self.map3d_active and self.map3d is not None:
+            self.map3d.zoom_by(dz)
+        else:
+            self.map.zoom_by(dz)
+
+    def _map_fit(self) -> None:
+        if self.map3d_active and self.map3d is not None:
+            self.map3d.reset_view()
+        else:
+            self.map.fit_all()
+
+    def _ensure_map3d(self) -> bool:
+        if self.map3d is not None:
+            return True
+        try:
+            from .mapview3d import Map3DView
+            view = Map3DView(self.map_stack)
+        except Exception as e:  # noqa: BLE001  没 OpenGL 模块/驱动时给个明确提示
+            self.btn3d.setChecked(False)
+            self._error("三维场景", f"无法创建三维视图：{e}")
+            return False
+        view.statusMessage.connect(self.set_status)
+        view.glFailed.connect(self._on_3d_failed)
+        self.map_stack.addWidget(view)
+        self.map3d = view
+        self.task_notice.raise_()
+        return True
+
+    def _on_3d_failed(self, why: str) -> None:
+        self.set_status(f"三维渲染不可用：{why}")
+        if self.map3d_active:
+            QTimer.singleShot(0, self.exit_3d)
+
+    def toggle_3d(self, checked: bool | None = None) -> None:
+        if checked is None:
+            checked = bool(self.btn3d.isChecked())
+        else:
+            self.btn3d.setChecked(bool(checked))
+        if checked:
+            self.enter_3d()
+        else:
+            self.exit_3d()
+
+    def enter_3d(self) -> None:
+        if self.map3d_active:
+            return
+        if getattr(self, "map_compare", None) is not None and self.map_compare.active:
+            self._exit_map_compare()
+        if not self._ensure_map3d():
+            self.btn3d.setChecked(False)
+            return
+        view = self.map3d
+        # 把当前二维视野作为没有 DEM 时的参照范围，切到三维不会看到一块空天
+        try:
+            fallback = self.map._view_lonlat_rect()
+        except Exception:  # noqa: BLE001
+            fallback = None
+        view.set_layers(list(self.store.layers.values()), self.visible,
+                        fallback_extent=fallback)
+        self.map3d_active = True
+        self.btn3d.setChecked(True)
+        self.compare_btn.setEnabled(False)
+        self.map_info.hide()
+        self.map_stack.setCurrentWidget(view)
+        self.task_notice.raise_()
+        view.setFocus()
+        if view.gl_error():
+            # 首次 show 时初始化失败（驱动/远程桌面），退回二维
+            why = view.gl_error()
+            self.exit_3d()
+            self.set_status(f"三维渲染不可用：{why}")
+            return
+        if self.digitizer is not None and self.digitizer.layer is not None:
+            self.digitizer.stop()
+        self.set_status("三维场景：左键平移 · 右键旋转 · 滚轮缩放 · 双击复位")
+        # 有的平台/远程桌面下 QOpenGLWidget 建上下文失败但不会走 initializeGL，
+        # gl_error 也是空的；延迟一小会儿再看 isValid，失败就退回二维。
+        QTimer.singleShot(250, lambda v=view: self._verify_3d_ready(v))
+
+    def _verify_3d_ready(self, view) -> None:
+        if self.map3d is not view or not self.map3d_active:
+            return
+        if view.isValid() and not view.gl_error():
+            return
+        why = view.gl_error() or "当前平台/驱动无法创建 OpenGL 3.3 上下文"
+        self.exit_3d()
+        self.set_status(f"三维渲染不可用：{why}")
+
+    def exit_3d(self) -> None:
+        if not self.map3d_active:
+            return
+        self.map_stack.setCurrentWidget(self.map_compare)
+        self.task_notice.raise_()
+        self.map3d_active = False
+        self.btn3d.setChecked(False)
+        self.compare_btn.setEnabled(True)
+        self.map_info.show()
+        self.map.invalidate()
+        self.set_status("已切换到二维地图")
+
     def toggle_map_compare(self) -> None:
         """进入/退出地图对比。"""
+        if self.map3d_active:
+            self.exit_3d()
         if getattr(self, "map_compare", None) is None:
             return
         if self.map_compare.active:
@@ -2520,6 +2649,12 @@ class MainWindow(QMainWindow):
         self.layer_list.blockSignals(False)
 
         self.map.set_layers(layers)
+        if self.map3d_active and self.map3d is not None:
+            try:
+                self.map3d.set_layers(layers, self.visible,
+                                      fallback_extent=self.map._view_lonlat_rect())
+            except Exception:  # noqa: BLE001
+                pass
         self.digitizer.sync_layer()
         if self.map_compare.active:
             self.map_compare.refresh_layers(layers, self.visible)
@@ -2633,6 +2768,8 @@ class MainWindow(QMainWindow):
         self.visible[layer_id] = bool(visible)
         self._sync_eye(layer_id, bool(visible))
         self.map.invalidate()
+        if self.map3d_active and self.map3d is not None:
+            self.map3d.set_visible_map(self.visible)
         self.digitizer.sync_layer()
         if getattr(self, "map_compare", None) is not None and self.map_compare.active:
             self.map_compare.set_layer_visibility(layer_id, bool(visible))
@@ -2827,6 +2964,8 @@ class MainWindow(QMainWindow):
             return
         self._take_layer_style(lay, style)
         self.map.refresh_layer_style(layer_id)
+        if self.map3d_active and self.map3d is not None:
+            self.map3d.refresh()
         self._refresh_legend()
 
     def apply_layer_style(self, layer_id: str, style: dict) -> None:

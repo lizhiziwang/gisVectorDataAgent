@@ -1,0 +1,113 @@
+"""三维引擎回归：DEM → 地形网格、图层正射贴图、垂直夸张。
+
+用法：.venv/Scripts/python.exe tools/test_terrain3d.py
+"""
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import geopandas as gpd
+from shapely.geometry import Point
+
+from PySide6.QtWidgets import QApplication
+
+from app.engine import Layer
+from app.raster import RasterLayer, read_info
+from native.terrain3d import build_scene, build_terrain, pick_dem_layer
+
+FAILS = []
+
+
+def check(name, got, want=True):
+    ok = (got == want) if not callable(want) else bool(want(got))
+    print(f"  {'OK ' if ok else '!! '} {name}: {got!r}")
+    if not ok:
+        FAILS.append(name)
+
+
+def main() -> int:
+    app = QApplication.instance() or QApplication([])
+    dem_info = read_info(ROOT / "samples" / "raster" / "dem.tif")
+    img_info = read_info(ROOT / "samples" / "raster" / "image.tif")
+    dem = RasterLayer("dem", "DEM 高程", dem_info, source=str(ROOT / "samples" / "raster" / "dem.tif"))
+    img = RasterLayer("img", "正射影像", img_info, source=str(ROOT / "samples" / "raster" / "image.tif"))
+    road = gpd.read_file(ROOT / "samples" / "道路.geojson")
+    pts = gpd.GeoDataFrame({"name": ["A", "B", "C"]},
+                           geometry=[Point(104.02, 30.60), Point(104.05, 30.64),
+                                     Point(104.08, 30.58)], crs="EPSG:4326")
+    roads = Layer(id="roads", name="道路", gdf=road)
+    points = Layer(id="points", name="公交站", gdf=pts)
+
+    print("[1] 高程源挑选")
+    slope = RasterLayer("slope", "坡度 slope", dem_info, source=str(ROOT / "samples" / "raster" / "dem.tif"))
+    check("选浮点单波段 DEM", getattr(pick_dem_layer([img, dem]), "id", None), "dem")
+    check("三波段影像不当 DEM", pick_dem_layer([img]), None)
+    check("坡度派生栅格不当 DEM", pick_dem_layer([slope]), None)
+    check("有 DEM 时压过坡度层", getattr(pick_dem_layer([slope, dem]), "id", None), "dem")
+
+    print("[2] 地形网格")
+    terrain = build_terrain(dem, tuple(dem_info.bounds), 64)
+    check("网格尺寸", (terrain.nx, terrain.ny), (64, 64))
+    check("有高程", terrain.has_dem, True)
+    check("高程范围合理", 200.0 < terrain.zmin < terrain.zmax < 1000.0, True)
+    check("地形范围不变", tuple(round(v, 6) for v in terrain.extent),
+          tuple(round(v, 6) for v in dem_info.bounds))
+    verts, idx = terrain.mesh(1.0)
+    check("顶点数", verts.shape, (64 * 64, 9))
+    check("顶点有限值", bool(np.isfinite(verts).all()), True)
+    check("索引范围", (int(idx.min()), int(idx.max())), (0, 64 * 64 - 1))
+    check("索引三角形数", len(idx) // 3, (64 - 1) * (64 - 1) * 2)
+    check("法线朝上", bool((verts[:, 5] > 0).all()), True)
+    v2, _ = terrain.mesh(2.0)
+    check("垂直夸张 2 倍", float(v2[:, 2].max() / verts[:, 2].max()), 2.0)
+
+    print("[3] 场景与贴图")
+    layers = [dem, img, roads]
+    scene = build_scene(layers, {l.id: True for l in layers},
+                        terrain_grid=64, drape_long_side=256)
+    check("场景不为空", scene is not None, True)
+    check("贴图已生成", bool(scene.drape is not None and not scene.drape.isNull()), True)
+    check("DEM 不作为贴图源重复叠加", scene.visible_ids, ("dem", "img", "roads"))
+    # 影像本身是彩色渐变，贴图中间应该有非零 alpha / 非单色
+    mid = scene.drape.pixelColor(scene.drape.width() // 2, scene.drape.height() // 2)
+    check("贴图有内容", mid.alpha() > 0, True)
+    arr = np.frombuffer(scene.drape.constBits(), dtype=np.uint8)
+    check("贴图像素有变化", int(arr[::97].std()) > 0, True)
+    # 只有 DEM 时不应该再把它当普通栅格贴一遍
+    scene_dem = build_scene([dem], {"dem": True}, terrain_grid=32, drape_long_side=128)
+    check("只有 DEM 时贴图全透明",
+          scene_dem.drape.pixelColor(64, 64).alpha(), 0)
+
+    print("[4] 点图层也能画到贴图里")
+    scene_pts = build_scene([dem, points], {"dem": True, "points": True},
+                            terrain_grid=64, drape_long_side=256,
+                            vector_budget=5.0)
+    check("点图层场景生成", bool(scene_pts and scene_pts.drape), True)
+
+    print("[5] 无 DEM → 平地")
+    scene_flat = build_scene([img, roads], {"img": True, "roads": True},
+                             terrain_grid=64, drape_long_side=256)
+    check("平地场景", bool(scene_flat and not scene_flat.terrain.has_dem), True)
+    check("平地 z 全为 0", float(np.max(np.abs(scene_flat.terrain.h))), 0.0)
+
+    print("[6] 回退范围")
+    empty = build_scene([], {}, fallback_extent=(104.0, 30.5, 104.1, 30.6),
+                        terrain_grid=32)
+    check("空图层也能建平地", bool(empty and not empty.terrain.has_dem), True)
+
+    app.quit()
+    print()
+    if FAILS:
+        print(f"结论: FAIL（{len(FAILS)} 项）：" + "、".join(FAILS))
+        return 1
+    print("结论: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
