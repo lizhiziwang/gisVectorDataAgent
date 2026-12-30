@@ -267,9 +267,18 @@ print("[5] 右键菜单「顺序」")
 import native.app as A  # noqa: E402
 
 
+class _NoopSignal:
+    def connect(self, *_a, **_k):
+        pass
+
+
 class _FakeMenu:
     def __init__(self, *a, **k):
         self.items = []
+        self.aboutToHide = _NoopSignal()
+
+    def deleteLater(self):
+        pass
 
     def addAction(self, label, *_a, **_k):
         self.items.append(label)
