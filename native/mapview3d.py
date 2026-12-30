@@ -8,7 +8,8 @@
    局部地形：左键拖动平移、右键/中键拖动旋转和俯仰、滚轮缩放、双击或「重置视角」复位；
    全球球体：左键/右键拖动都旋转球体、滚轮缩放、双击或「重置视角」复位。
    没有 DEM、也没有本地图层时，默认底图是一个贴了全球影像的球体；有 DEM 或
-   本地数据时沿用局部地形，避免把本地细节压到低分辨率的全球贴图上。
+   本地数据且同时有在线底图时，保留球体底图，再把当前视野的局部地形作为高清贴图
+   贴到球面上；没有在线底图时才退回局部地形。
 
 设计取舍
 --------
@@ -258,12 +259,18 @@ class Map3DView(QOpenGLWidget):
         self._terrain_vao = None
         self._sky_vao = None
         self._ground_vao = None
+        self._globe_vao = None
         self._vbo = None
         self._ground_vbo = None
+        self._globe_vbo = None
         self._ground_count = 0
+        self._globe_count = 0
         self._ibo = None
         self._texture = None
+        self._globe_texture = None
         self._index_count = 0
+        self._globe_mesh_dirty = True
+        self._globe_tex_dirty = True
         self._mesh_dirty = True
         self._tex_dirty = True
 
@@ -352,8 +359,13 @@ class Map3DView(QOpenGLWidget):
     def gl_error(self) -> str:
         return self._gl_error
 
-    def _is_globe(self) -> bool:
+    def _has_globe(self) -> bool:
         return bool(self._model is not None and self._model.globe is not None)
+
+    def _is_globe(self) -> bool:
+        """纯全球球体模式；球体+局部贴图仍用局部相机。"""
+        return bool(self._model is not None and self._model.globe is not None
+                    and not self._model.local_patch)
 
     def _pitch_limits(self) -> tuple[float, float]:
         return (-85.0, 85.0) if self._is_globe() else (3.0, 89.0)
@@ -387,6 +399,7 @@ class Map3DView(QOpenGLWidget):
         if scene is None:
             self._model = None
             self._index_count = 0
+            self._globe_count = 0
             self._fitted = False
             self._camera_globe = False
             self._sub.setText("高程源：—")
@@ -399,18 +412,24 @@ class Map3DView(QOpenGLWidget):
         old_globe = self._camera_globe
         self._model = scene
         self._camera_extent = tuple(round(v, 7) for v in scene.extent)
-        self._camera_globe = scene.globe is not None
+        self._camera_globe = scene.globe is not None and not scene.local_patch
         self._mesh_dirty = True
+        self._globe_mesh_dirty = True
         self._tex_dirty = True
+        self._globe_tex_dirty = True
         if (old_extent != self._camera_extent or old_globe != self._camera_globe
                 or not self._fitted):
             self._fitted = False
             self._fit_if_needed(force=True)
         self._update_hud_values()
-        if scene.globe is not None:
+        if scene.globe is not None and not scene.local_patch:
             self._hint.setText("左键旋转 · 滚轮缩放 · 双击复位")
             self._exag_slider.setEnabled(False)
             self.statusMessage.emit("三维场景：全球球体 · 相机已就绪")
+        elif scene.globe is not None:
+            self._hint.setText("左键旋转 · 滚轮缩放 · 双击复位")
+            self._exag_slider.setEnabled(True)
+            self.statusMessage.emit("三维场景：地球底图 + 局部高清贴图 · 相机已就绪")
         else:
             dem = scene.dem_name or "未检测到 DEM（平地）"
             self._hint.setText("左键平移 · 右键旋转 · 滚轮缩放 · 双击复位")
@@ -434,7 +453,7 @@ class Map3DView(QOpenGLWidget):
     def _scene_radius(self) -> float:
         if self._model is None:
             return 10000.0
-        if self._model.globe is not None:
+        if self._model.globe is not None and not self._model.local_patch:
             return max(1.0, float(self._model.globe.radius))
         t = self._model.terrain
         dx = float(np.max(np.abs(t.x))) if t.x.size else 0.0
@@ -515,10 +534,14 @@ class Map3DView(QOpenGLWidget):
             self._sky_vao.create()
             self._ground_vao = QOpenGLVertexArrayObject(self)
             self._ground_vao.create()
+            self._globe_vao = QOpenGLVertexArrayObject(self)
+            self._globe_vao.create()
             self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
             self._vbo.create()
             self._ground_vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
             self._ground_vbo.create()
+            self._globe_vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            self._globe_vbo.create()
             self._ibo = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
             self._ibo.create()
             gl = self._gl_fns
@@ -551,19 +574,42 @@ class Map3DView(QOpenGLWidget):
         model = self._model
         if model is None:
             self._index_count = 0
+            self._globe_count = 0
             return
-        if model.globe is not None:
+        # 纯全球球体：球面网格就是主网格。
+        if model.globe is not None and not model.local_patch:
             verts, idx = model.globe.mesh()
+            self._index_count = self._fill_mesh_vao(self._terrain_vao,
+                                                    self._vbo, verts, idx)
+            self._globe_count = 0
+        elif model.globe is not None:
+            # 全球底图 + 局部高清贴图：局部地形按经纬度贴到球面上。
+            x0, y0, x1, y1 = model.extent
+            verts, idx = model.globe.mesh(0.5 * (x0 + x1), 0.5 * (y0 + y1))
+            self._globe_count = self._fill_mesh_vao(self._globe_vao,
+                                                    self._globe_vbo, verts, idx)
+            verts, idx = model.terrain.globe_mesh(
+                model.globe.radius, model.terrain.extent, self._exag,
+                offset=60.0)
+            self._index_count = self._fill_mesh_vao(self._terrain_vao,
+                                                    self._vbo, verts, idx)
         else:
             verts, idx = model.terrain.mesh(self._exag)
+            self._index_count = self._fill_mesh_vao(self._terrain_vao,
+                                                    self._vbo, verts, idx)
+            self._globe_count = 0
+        self._mesh_dirty = False
+        self._globe_mesh_dirty = False
+
+    def _fill_mesh_vao(self, vao, vbo, verts, idx) -> int:
         # PySide6 的 glDrawElements 对索引指针（void*）的绑定有 bug，
         # 永远报 "wrong argument values"；这里直接把索引展开成三角顶点列表，
         # 走 glDrawArrays。256×256 网格多出约 14MB 顶点，换来的是稳定。
         draw = verts[idx]
-        self._vbo.bind()
-        self._vbo.allocate(draw.tobytes(), draw.nbytes)
-        self._terrain_vao.bind()
-        self._vbo.bind()
+        vbo.bind()
+        vbo.allocate(draw.tobytes(), draw.nbytes)
+        vao.bind()
+        vbo.bind()
         prog = self._terrain_prog
         prog.bind()
         prog.enableAttributeArray(0)
@@ -575,10 +621,9 @@ class Map3DView(QOpenGLWidget):
         prog.enableAttributeArray(3)
         prog.setAttributeBuffer(3, GL_FLOAT, 32, 1, VERTEX_STRIDE)
         prog.release()
-        self._terrain_vao.release()
-        self._vbo.release()
-        self._index_count = int(draw.shape[0])
-        self._mesh_dirty = False
+        vao.release()
+        vbo.release()
+        return int(draw.shape[0])
 
     def _upload_ground(self) -> None:
         """铺一块比地形大很多的地面，并给地形边界补一圈落到地面的垂直裙边。
@@ -626,28 +671,41 @@ class Map3DView(QOpenGLWidget):
         self._ground_count = int(quad.shape[0])
 
     def _upload_texture(self) -> None:
-        if self._texture is not None:
-            try:
-                self._texture.destroy()
-            except Exception:  # noqa: BLE001
-                pass
-            self._texture = None
+        for attr in ("_texture", "_globe_texture"):
+            tex = getattr(self, attr, None)
+            if tex is not None:
+                try:
+                    tex.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
         model = self._model
-        if model is None or model.drape is None or model.drape.isNull():
+        if model is None:
             self._tex_dirty = False
+            self._globe_tex_dirty = False
             return
+        pure = model.globe is not None and not model.local_patch
+        if model.drape is not None and not model.drape.isNull():
+            self._texture = self._make_texture(model.drape, repeat=pure)
+        if model.globe is not None and model.local_patch:
+            if model.globe_drape is not None and not model.globe_drape.isNull():
+                self._globe_texture = self._make_texture(model.globe_drape,
+                                                          repeat=True)
+        self._tex_dirty = False
+        self._globe_tex_dirty = False
+
+    def _make_texture(self, img: QImage, repeat: bool) -> QOpenGLTexture:
         # QImage 第 0 行在北；这里翻转成 v=0 在南，和网格 UV 对齐。
         # 先转成非预乘 RGBA：贴图里的半透明填充/描边在着色器里按 alpha 混到高程底色上，
         # 用预乘 RGB 会再乘一次 alpha，半透明区域会发暗。
-        img = model.drape.convertToFormat(QImage.Format_RGBA8888).mirrored(False, True)
-        tex = QOpenGLTexture(img, QOpenGLTexture.MipMapGeneration.GenerateMipMaps)
+        qimg = img.convertToFormat(QImage.Format_RGBA8888).mirrored(False, True)
+        tex = QOpenGLTexture(qimg, QOpenGLTexture.MipMapGeneration.GenerateMipMaps)
         tex.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear)
         tex.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
         # 球面经度在 ±180° 接缝，横向重复采样才不会出现一条缝；局部地形仍夹边。
-        tex.setWrapMode(QOpenGLTexture.WrapMode.Repeat if model.globe is not None
+        tex.setWrapMode(QOpenGLTexture.WrapMode.Repeat if repeat
                         else QOpenGLTexture.WrapMode.ClampToEdge)
-        self._texture = tex
-        self._tex_dirty = False
+        return tex
 
     def paintGL(self):
         if not self._gl_ok:
@@ -678,7 +736,8 @@ class Map3DView(QOpenGLWidget):
 
         if self._model is None:
             return
-        globe = self._model.globe is not None
+        globe = self._has_globe()
+        pure = self._is_globe()
         eye, forward, right, up = self._camera_basis()
         radius = self._scene_radius()
         near = max(0.5, self._distance * 0.003)
@@ -702,6 +761,7 @@ class Map3DView(QOpenGLWidget):
             _uniform(self._sky_prog, "uTanHalfFov",
                      math.tan(math.radians(self._fov * 0.5)))
             _uniform(self._sky_prog, "uAspect", w / max(1, h))
+            # 纯球体和「球体 + 局部贴图」都在太空背景下；只有没有球体的局部地形用天空渐变。
             _uniform(self._sky_prog, "uGlobe", 1 if globe else 0)
             self._sky_vao.bind()
             gl.glDrawArrays(GL_TRIANGLES, 0, 3)
@@ -711,42 +771,51 @@ class Map3DView(QOpenGLWidget):
             gl.glDepthMask(True)
             gl.glEnable(GL_DEPTH_TEST)
 
-        # 2) 地面 + 地形（球体模式下这一步画的是球面网格）
-        if self._index_count <= 0:
+        # 2) 地面 + 地形（球体模式下画球面网格；混合模式先画全球底图再画局部高清贴图）
+        if self._index_count <= 0 and self._globe_count <= 0:
             return
         gl.glDisable(GL_CULL_FACE)
         prog = self._terrain_prog
         prog.bind()
-        has_dem = bool(self._model.terrain.has_dem and not globe)
-        has_tex = self._texture is not None
         _uniform(prog, "uMVP", vp)
         _uniform(prog, "uSunDir", sun)
         _uniform(prog, "uCamPos", eye)
-        _uniform(prog, "uHasDem", 1 if has_dem else 0)
-        _uniform(prog, "uHasTex", 1 if has_tex else 0)
         _uniform(prog, "uTexOpacity", 1.0)
-        # 球体在太空里，不需要局部地形那种向地平线淡出的雾。
-        _uniform(prog, "uFogDensity", 0.0 if globe else 0.14 / max(1.0, radius))
         _uniform(prog, "uFogColor", QVector3D(0.76, 0.84, 0.88))
 
-        # 地面：无贴图、无高程色带，铺在地形下方向远处延伸。球体没有地面。
-        if self._ground_count > 0 and not globe:
-            _uniform(prog, "uHasDem", 0)
-            _uniform(prog, "uHasTex", 0)
-            self._ground_vao.bind()
-            gl.glDrawArrays(GL_TRIANGLES, 0, self._ground_count)
-            self._ground_vao.release()
+        def draw_vao(vao, count, tex, has_dem):
+            if count <= 0:
+                return
             _uniform(prog, "uHasDem", 1 if has_dem else 0)
-            _uniform(prog, "uHasTex", 1 if has_tex else 0)
+            _uniform(prog, "uHasTex", 1 if tex is not None else 0)
+            _uniform(prog, "uFogDensity", 0.0 if globe else 0.14 / max(1.0, radius))
+            if tex is not None:
+                tex.bind(0)
+                _uniform(prog, "uTex", 0)
+            vao.bind()
+            gl.glDrawArrays(GL_TRIANGLES, 0, count)
+            vao.release()
+            if tex is not None:
+                tex.release()
 
-        if self._texture is not None:
-            self._texture.bind(0)
-            _uniform(prog, "uTex", 0)
-        self._terrain_vao.bind()
-        gl.glDrawArrays(GL_TRIANGLES, 0, self._index_count)
-        self._terrain_vao.release()
-        if self._texture is not None:
-            self._texture.release()
+        if not globe:
+            # 局部地形：地面无贴图、无高程，铺在地形下方向远处延伸。
+            if self._ground_count > 0:
+                _uniform(prog, "uHasDem", 0)
+                _uniform(prog, "uHasTex", 0)
+                _uniform(prog, "uFogDensity", 0.14 / max(1.0, radius))
+                self._ground_vao.bind()
+                gl.glDrawArrays(GL_TRIANGLES, 0, self._ground_count)
+                self._ground_vao.release()
+            draw_vao(self._terrain_vao, self._index_count, self._texture,
+                     bool(self._model.terrain.has_dem))
+        elif pure:
+            draw_vao(self._terrain_vao, self._index_count, self._texture, False)
+        else:
+            # 球体底图（全球在线底图）在下，局部高清地形/矢量贴图在上。
+            draw_vao(self._globe_vao, self._globe_count, self._globe_texture, False)
+            draw_vao(self._terrain_vao, self._index_count, self._texture,
+                     bool(self._model.terrain.has_dem))
         prog.release()
 
     # ------------------------------------------------------------------ 交互
@@ -768,8 +837,8 @@ class Map3DView(QOpenGLWidget):
         self._drag_moved += abs(dx) + abs(dy)
         if (self._drag == Qt.MouseButton.LeftButton
                 and not (e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                and not self._is_globe()):
-            # 局部地形：左键拖动平移，右键/中键拖动旋转和俯仰
+                and not self._has_globe()):
+            # 无球体的局部地形：左键拖动平移，右键/中键拖动旋转和俯仰
             _eye, _fwd, right, up = self._camera_basis()
             scale = self._distance * 0.0012
             self._target += right * (-dx * scale)
@@ -820,7 +889,7 @@ class Map3DView(QOpenGLWidget):
             self._distance *= 0.88
             self._clamp_distance()
             self.update()
-        elif key in (Qt.Key.Key_Minus):
+        elif key == Qt.Key.Key_Minus:
             self._distance *= 1.14
             self._clamp_distance()
             self.update()
@@ -853,8 +922,9 @@ class Map3DView(QOpenGLWidget):
         try:
             if self.context() is not None and self.context().isValid():
                 self.makeCurrent()
-                for attr in ("_texture", "_vbo", "_ground_vbo", "_ibo",
-                             "_terrain_vao", "_sky_vao", "_ground_vao",
+                for attr in ("_texture", "_globe_texture", "_vbo", "_ground_vbo",
+                             "_globe_vbo", "_ibo", "_terrain_vao", "_sky_vao",
+                             "_ground_vao", "_globe_vao",
                              "_terrain_prog", "_sky_prog"):
                     obj = getattr(self, attr, None)
                     if obj is None:
@@ -969,8 +1039,11 @@ class Map3DView(QOpenGLWidget):
         except Exception:  # noqa: BLE001
             pass
         if self._model is not None:
-            if self._model.globe is not None:
+            if self._is_globe():
                 self._sub.setText("场景：全球球体 · 未检测到 DEM")
+            elif self._model.globe is not None:
+                self._sub.setText("基础：地球 · "
+                                  + (self._model.dem_name or "局部高清贴图"))
             else:
                 self._sub.setText("高程源："
                                   + (self._model.dem_name or "未检测到 DEM（平地）"))

@@ -157,6 +157,58 @@ def main() -> int:
             check("球体重置视角恢复距离",
                   abs(globe_view.camera_state()["distance"] - before) < 1e-3, True)
             check("球体重置视角无 GL 错误", globe_view.gl_error(), "")
+
+            # 增加本地矢量后，应变成「地球底图 + 局部高清贴图」，而不是退回平面。
+            globe_view.set_layers([base, roads], {"tdt": True, "roads": True},
+                                  fallback_extent=(103.0, 29.0, 105.0, 31.0))
+            globe_view.rebuild()
+            QTest.qWait(300)
+            hm = globe_view.scene_model()
+            check("在线底图 + 本地矢量 → 球体 + 局部贴图",
+                  bool(hm and hm.globe is not None and hm.local_patch), True)
+            check("球体 + 局部贴图不铺局部地面", globe_view._ground_count, 0)
+            check("局部贴图网格已上传", globe_view._index_count > 0, True)
+            check("球体底图网格已上传", globe_view._globe_count > 0, True)
+            check("局部与球体贴图都上传",
+                  globe_view._texture is not None
+                  and globe_view._globe_texture is not None, True)
+            hcam = globe_view.camera_state()
+            check("局部相机仍围绕局部中心",
+                  tuple(round(v, 6) for v in hcam["target"]), (0.0, 0.0, 0.0))
+            check("局部相机在球体表面附近",
+                  bool(hm and hcam["distance"] < hm.globe.radius * 0.8), True)
+            check("球体 + 局部贴图无 GL 错误", globe_view.gl_error(), "")
+            himg = globe_view.grabFramebuffer()
+            check("球体 + 局部贴图抓帧成功", bool(himg and not himg.isNull()), True)
+            if himg and not himg.isNull():
+                arr = np.frombuffer(himg.constBits(), dtype=np.uint8)
+                check("球体 + 局部贴图画面不是纯色",
+                      float(arr[::131].std()) > 0, True)
+                himg.save(str(ROOT / "tmp" / "test3d_hybrid_gl.png"))
+            check("球体 + 局部贴图重置无错误",
+                  (globe_view.reset_view(), globe_view.gl_error())[1], "")
+
+            # 有 DEM 时同样保持球体，局部贴图换成带真实起伏的 DEM 网格。
+            globe_view.set_layers([base, dem, img, roads],
+                                  {"tdt": True, "dem": True, "img": True,
+                                   "roads": True},
+                                  fallback_extent=tuple(dem_info.bounds))
+            globe_view.rebuild()
+            QTest.qWait(300)
+            dm = globe_view.scene_model()
+            check("在线底图 + DEM + 本地图层 → 球体 + 局部地形",
+                  bool(dm and dm.globe is not None and dm.local_patch
+                       and dm.terrain.has_dem), True)
+            check("DEM 混合模式不铺局部地面", globe_view._ground_count, 0)
+            check("DEM 混合模式无 GL 错误", globe_view.gl_error(), "")
+            dimg = globe_view.grabFramebuffer()
+            check("DEM 混合模式抓帧成功",
+                  bool(dimg and not dimg.isNull()), True)
+            if dimg and not dimg.isNull():
+                arr = np.frombuffer(dimg.constBits(), dtype=np.uint8)
+                check("DEM 混合模式画面不是纯色",
+                      float(arr[::131].std()) > 0, True)
+                dimg.save(str(ROOT / "tmp" / "test3d_hybrid_dem_gl.png"))
     finally:
         terrain3d._render_online_layer = old_online
         globe_view.close()

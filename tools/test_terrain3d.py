@@ -139,7 +139,45 @@ def main() -> int:
                                           scene_online.drape.height() // 2)
         check("在线底图重投影后颜色不变", (c.red(), c.green(), c.blue()),
               (12, 120, 222))
-        check("有 DEM 时仍是局部地形", scene_online.globe is None, True)
+        check("DEM + 在线底图：地球底图 + 局部地形",
+              scene_online.globe is not None and scene_online.local_patch, True)
+        check("DEM 仍然保留", scene_online.terrain.has_dem, True)
+        check("DEM 场景全球底图有在线颜色",
+              scene_online.globe_drape is not None
+              and scene_online.globe_drape.width() == scene_online.globe_drape.height() * 2, True)
+
+        # 全球底图 + 本地矢量：矢量必须作为球面上的局部高清贴图出现，
+        # 不能把三维基础退回一块悬空平地。
+        scene_local = build_scene([base, roads], {"base": True, "roads": True},
+                                  fallback_extent=(103.0, 29.0, 119.0, 31.0),
+                                  terrain_grid=32, drape_long_side=128,
+                                  vector_budget=1.0)
+        check("在线底图 + 本地矢量 → 球体",
+              scene_local.globe is not None, True)
+        check("在线底图 + 本地矢量 → 局部贴图叠加",
+              scene_local.local_patch, True)
+        check("局部贴图仍为平地", not scene_local.terrain.has_dem, True)
+        check("局部贴图有底图颜色",
+              bool(scene_local.drape)
+              and scene_local.drape.pixelColor(10, 10).alpha() > 0, True)
+        check("全球底图与局部贴图同时存在",
+              bool(scene_local.globe_drape)
+              and scene_local.globe_drape.width()
+              == scene_local.globe_drape.height() * 2, True)
+        pv, pi = scene_local.terrain.globe_mesh(
+            scene_local.globe.radius, scene_local.terrain.extent, 1.0, 60.0)
+        center = scene_local.terrain.extent
+        lon0, lat0 = 0.5 * (center[0] + center[2]), 0.5 * (center[1] + center[3])
+        gv, gi = scene_local.globe.mesh(lon0, lat0)
+        check("局部贴图落在球面上",
+              bool(np.all(np.linalg.norm(
+                  pv[:, 0:3] + np.array([0.0, 0.0, scene_local.globe.radius]),
+                  axis=1) > scene_local.globe.radius)), True)
+        check("球面局部贴图顶点有限值", bool(np.isfinite(pv).all()), True)
+        check("球面局部贴图法线朝外",
+              bool((np.sum(pv[:, 0:3] * pv[:, 3:6], axis=1) > 0).all()), True)
+        check("全球底图对齐到局部中心",
+              -5000.0 < float(gv[:, 2].max()) <= 1.0, True)
 
         # 没有 DEM、只有在线底图时，三维基础应该是球体，而不是一块悬空矩形。
         scene_globe = build_scene([base], {"base": True},

@@ -203,6 +203,66 @@ class Terrain:
         verts = verts.reshape(-1, 9)
 
         nx, ny = self.nx, self.ny
+        idx = self._indices()
+        return verts, idx
+
+    def globe_mesh(self, radius: float, center_extent: tuple,
+                   exaggeration: float = 1.0,
+                   offset: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+        """把局部地形贴到球面上，作为全球底图上的高清局部瓦片。
+
+        局部地形仍然按自己的矩形范围采 DEM/画矢量；这里只把每个格网点按
+        经纬度落到球面。球心在 (0, 0, -R)，局部范围的经纬度中心正对 +Z、
+        位于原点，所以局部相机（目标在原点附近）能同时看到高清局部地形和
+        周围的地球底图；局部地形边界与全球球体底图在经纬度上严格对齐。
+        """
+        ex = max(0.05, float(exaggeration))
+        R = max(1.0, float(radius))
+        lon0, lat0 = 0.5 * (center_extent[0] + center_extent[2]), 0.5 * (center_extent[1] + center_extent[3])
+        dlon = max(1e-9, float(center_extent[2] - center_extent[0]))
+        dlat = max(1e-9, float(center_extent[3] - center_extent[1]))
+        X, Y = np.meshgrid(self.x, self.y)
+        lx0, lx1 = float(self.x[0]), float(self.x[-1])
+        ly0, ly1 = float(self.y[0]), float(self.y[-1])
+        lon = np.radians(lon0 + (X / max(1e-9, lx1 - lx0)) * dlon)
+        lat = np.radians(lat0 + (Y / max(1e-9, ly1 - ly0)) * dlat)
+        clat = np.cos(lat)
+        unit = np.stack([clat * np.cos(lon), clat * np.sin(lon),
+                         np.sin(lat)], axis=-1)
+        z = self.h * ex
+        basis = _globe_basis(lon0, lat0)
+        pos = unit * (R + z + float(offset))[..., None]
+        pos = pos @ basis.T
+        pos[..., 2] -= R
+        if not self.has_dem:
+            # 无 DEM 时局部面就是球面本身，法线直接取球面径向，
+            # 与底图球体完全一致，避免边缘法线差分造成一圈发亮的接缝。
+            n = unit @ basis.T
+        else:
+            # 有 DEM 时由球面上的网格重新算法线，保留坡向并跟随地球曲率。
+            tang_x = np.gradient(pos, axis=1)
+            tang_y = np.gradient(pos, axis=0)
+            n = np.cross(tang_x, tang_y)
+            nn = np.linalg.norm(n, axis=-1, keepdims=True)
+            n = n / np.where(nn > 1e-12, nn, 1.0)
+
+        zr = self.zmax - self.zmin
+        hn = ((self.h - self.zmin) / zr
+              if zr > 1e-9 and self.has_dem else np.zeros_like(self.h))
+        x0, x1 = float(self.x[0]), float(self.x[-1])
+        y0, y1 = float(self.y[0]), float(self.y[-1])
+        u = np.zeros_like(X) if abs(x1 - x0) < 1e-9 else (X - x0) / (x1 - x0)
+        v = np.zeros_like(Y) if abs(y1 - y0) < 1e-9 else (Y - y0) / (y1 - y0)
+        verts = np.empty(z.shape + (9,), dtype=np.float32)
+        verts[..., 0:3] = pos
+        verts[..., 3:6] = n
+        verts[..., 6] = u
+        verts[..., 7] = v
+        verts[..., 8] = hn
+        return verts.reshape(-1, 9), self._indices()
+
+    def _indices(self) -> np.ndarray:
+        nx, ny = self.nx, self.ny
         ii = np.arange(ny - 1, dtype=np.int64)[:, None]
         jj = np.arange(nx - 1, dtype=np.int64)[None, :]
         a = ii * nx + jj
@@ -217,7 +277,7 @@ class Terrain:
         idx[..., 3] = b
         idx[..., 4] = d
         idx[..., 5] = c
-        return verts, idx.reshape(-1)
+        return idx.reshape(-1)
 
     def skirt_mesh(self, exaggeration: float = 1.0,
                    base_z: float | None = None) -> np.ndarray:
@@ -279,7 +339,8 @@ class Globe:
     lon_segments: int = 128
     lat_segments: int = 64
 
-    def mesh(self) -> tuple[np.ndarray, np.ndarray]:
+    def mesh(self, lon_deg: float | None = None,
+             lat_deg: float | None = None) -> tuple[np.ndarray, np.ndarray]:
         nlon = max(8, int(self.lon_segments))
         nlat = max(4, int(self.lat_segments))
         lon = np.linspace(-math.pi, math.pi, nlon + 1)
@@ -311,7 +372,31 @@ class Globe:
         idx[..., 3] = b
         idx[..., 4] = d
         idx[..., 5] = c
-        return verts.reshape(-1, 9), idx.reshape(-1)
+        idx = idx.reshape(-1)
+        flat = verts.reshape(-1, 9)
+        if lon_deg is not None and lat_deg is not None:
+            pos = flat[:, 0:3].astype(np.float64)
+            nrm = flat[:, 3:6].astype(np.float64)
+            basis = _globe_basis(lon_deg, lat_deg)
+            pos = pos @ basis.T
+            pos[:, 2] -= float(self.radius)
+            flat[:, 0:3] = pos
+            flat[:, 3:6] = nrm @ basis.T
+        return flat, idx
+
+
+def _globe_basis(lon_deg: float, lat_deg: float) -> np.ndarray:
+    """把 (lon,lat) 对齐到 +Z 的旋转矩阵：东→+X、北→+Y、上→+Z。"""
+    lon = math.radians(float(lon_deg))
+    lat = math.radians(float(lat_deg))
+    up = np.array([math.cos(lat) * math.cos(lon),
+                   math.cos(lat) * math.sin(lon),
+                   math.sin(lat)], dtype=np.float64)
+    east = np.array([-math.sin(lon), math.cos(lon), 0.0], dtype=np.float64)
+    north = np.array([-math.sin(lat) * math.cos(lon),
+                      -math.sin(lat) * math.sin(lon),
+                      math.cos(lat)], dtype=np.float64)
+    return np.stack([east, north, up], axis=0)
 
 
 def _flat_terrain(extent: tuple, n: int = 128) -> Terrain:
@@ -770,8 +855,12 @@ class SceneModel:
     dem_name: str
     visible_ids: tuple[str, ...]
     title: str = ""
-    #: 非 None 时渲染全球球体（无 DEM 且没有本地矢量/栅格图层）。
+    #: 非 None 时画全球球体；`local_patch` 为 True 时是「球体底图 + 局部地形」。
     globe: Globe | None = None
+    #: 球体底图（仅在线图层）的全球贴图；纯球体模式可复用 `drape`。
+    globe_drape: QImage | None = None
+    #: 是否有局部地形/本地要素（局部模式或球体上的局部高清贴图）。
+    local_patch: bool = False
 
     @property
     def has_drape(self) -> bool:
@@ -785,18 +874,19 @@ def build_scene(layers, visible: dict | None = None,
                 vector_budget: float = DEFAULT_VECTOR_BUDGET) -> SceneModel | None:
     """根据可见图层构建三维场景。
 
-    · 有 DEM：地形起伏 + 其余可见图层作为贴图；
-    · 没有 DEM 且可见图层只有在线底图：渲染可旋转的全球球体，底图按全球
-      等距经纬度贴到球面（ArcGIS Pro 的 Global Scene 基础）；
-    · 没有 DEM 但有本地矢量/栅格：保留局部平地，避免把局部要素压进全球
-      低分辨率贴图里；
-    · 什么都没有但给定了 fallback_extent：空球体（让用户至少看到相机视角）。
+    · 有 DEM：局部地形起伏 + 其余可见图层作为贴图；如果还有在线底图，则
+      把这块局部地形贴到地球球面上，成「全球底图 + 局部高清贴图」；
+    · 没有 DEM 且可见图层只有在线底图：渲染可旋转的全球球体；
+    · 没有 DEM 但有本地矢量/栅格：同样把局部高清贴图贴到在线底图球面上；
+      没有在线底图时退回局部平地；
+    · 什么都没有：空球体或 None。
     """
     visible = dict(visible or {})
     vis = [l for l in (layers or []) if visible.get(getattr(l, "id", ""), True)]
     dem = pick_dem_layer(vis)
     local_layers = [l for l in vis if not getattr(l, "online", None)]
-    use_globe = dem is None and not local_layers
+    online_layers = [l for l in vis if getattr(l, "online", None)]
+    pure_globe = dem is None and not local_layers
     extent = None
     if dem is not None:
         extent = _layer_bounds(dem)
@@ -817,19 +907,22 @@ def build_scene(layers, visible: dict | None = None,
         terrain = _flat_terrain(extent, max(16, min(128, int(terrain_grid))))
         dem = None
     globe = None
-    if use_globe:
+    globe_drape = None
+    local_patch = not pure_globe
+    gw = min(1280, max(512, int(drape_long_side) * 2))
+    gh = max(256, gw // 2)
+    if pure_globe:
         globe = Globe(radius=DEFAULT_GLOBE_RADIUS)
         # 球面贴图严格 2:1（等距经纬度）。全球视图只需要 z=2 的 16 张瓦片；
         # 再往上取 64 张既慢又容易被天地图限速。1280×640 的贴图在 1080p
         # 的球体上已经够用，且严格保持 2:1。
-        gw = min(1280, max(512, int(drape_long_side) * 2))
-        gh = max(256, gw // 2)
         try:
             drape, ds = render_drape(vis, (-180.0, -90.0, 180.0, 90.0),
                                      long_side=gw, exclude_id=None,
                                      budget=vector_budget, size=(gw, gh))
         except Exception:  # noqa: BLE001
             drape, ds = None, (0, 0)
+        globe_drape = drape
     else:
         try:
             drape, ds = render_drape(vis, terrain.extent, drape_long_side,
@@ -837,8 +930,19 @@ def build_scene(layers, visible: dict | None = None,
                                      budget=vector_budget)
         except Exception:  # noqa: BLE001
             drape, ds = None, (0, 0)
+        if online_layers:
+            globe = Globe(radius=DEFAULT_GLOBE_RADIUS)
+            try:
+                globe_drape, _ = render_drape(
+                    online_layers, (-180.0, -90.0, 180.0, 90.0),
+                    long_side=gw, exclude_id=None,
+                    budget=vector_budget, size=(gw, gh))
+            except Exception:  # noqa: BLE001
+                globe_drape = None
     if drape is not None and drape.isNull():
         drape = None
+    if globe_drape is not None and globe_drape.isNull():
+        globe_drape = None
     title = str(getattr(dem, "name", "") or "") if dem is not None else ""
     return SceneModel(
         extent=terrain.extent,
@@ -850,4 +954,6 @@ def build_scene(layers, visible: dict | None = None,
         visible_ids=tuple(str(getattr(l, "id", "")) for l in vis),
         title=title,
         globe=globe,
+        globe_drape=globe_drape,
+        local_patch=local_patch,
     )
