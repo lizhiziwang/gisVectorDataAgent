@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 import re
+import time
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
@@ -525,33 +527,46 @@ def fetch_bytes(url: str, timeout: float = FETCH_TIMEOUT,
 
     `headers` 是用户在弹窗里填的自定义请求头（Token 可写在 Authorization 里），
     会覆盖同名的默认 UA/Referer。
+
+    网络瓦片偶尔会短暂超时/断流；一次失败就直接丢掉会让整幅三维贴图缺一块。
+    这里做一次短重试（第二次用更短的超时），但 403/404 这类明确拒绝不重试，
+    避免把 Key 失效或资源不存在放大成双倍请求。重试发生在真实取数函数里，
+    单测和三维渲染里替换 `fetch_bytes` 的假实现不受影响。
     """
-    try:
-        parts = urlsplit(str(url))
-        referer = (f"{parts.scheme}://{parts.netloc}/"
-                   if parts.scheme and parts.netloc else "")
-        req_headers = {
-            # 有些瓦片服务默认拒绝 Python-urllib；带一个常见 UA 和同源 Referer。
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                          "AppleWebKit/537.36 (KHTML, like Gecko) "
-                          "Chrome/120.0 Safari/537.36",
-            "Accept": "image/avif,image/webp,image/png,image/*,*/*;q=0.8",
-        }
-        if referer:
-            req_headers["Referer"] = referer
-        for k, v in parse_headers(headers or {}).items():
-            # HTTP 头名不区分大小写：先删掉同名旧项，再写用户的值。
-            for old in [x for x in req_headers if x.lower() == k.lower()]:
-                req_headers.pop(old, None)
-            req_headers[k] = v
-        req = Request(str(url), headers=req_headers)
-        with urlopen(req, timeout=float(timeout)) as resp:
-            data = resp.read(int(max_bytes) + 1)
-        if not data or len(data) > int(max_bytes):
-            return None
-        return data
-    except Exception:  # noqa: BLE001
-        return None
+    for attempt in range(2):
+        try:
+            parts = urlsplit(str(url))
+            referer = (f"{parts.scheme}://{parts.netloc}/"
+                       if parts.scheme and parts.netloc else "")
+            req_headers = {
+                # 有些瓦片服务默认拒绝 Python-urllib；带一个常见 UA 和同源 Referer。
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/120.0 Safari/537.36",
+                "Accept": "image/avif,image/webp,image/png,image/*,*/*;q=0.8",
+            }
+            if referer:
+                req_headers["Referer"] = referer
+            for k, v in parse_headers(headers or {}).items():
+                # HTTP 头名不区分大小写：先删掉同名旧项，再写用户的值。
+                for old in [x for x in req_headers if x.lower() == k.lower()]:
+                    req_headers.pop(old, None)
+                req_headers[k] = v
+            req = Request(str(url), headers=req_headers)
+            attempt_timeout = (float(timeout) if attempt == 0
+                               else min(float(timeout), 3.0))
+            with urlopen(req, timeout=attempt_timeout) as resp:
+                data = resp.read(int(max_bytes) + 1)
+            if data and len(data) <= int(max_bytes):
+                return data
+        except HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504):
+                return None
+        except Exception:  # noqa: BLE001
+            pass
+        if attempt == 0:
+            time.sleep(0.35)
+    return None
 
 
 def online_raster_info(cfg: dict):

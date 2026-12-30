@@ -45,7 +45,7 @@ app = QApplication([])
 
 # ---------------------------------------------------------------- 纯逻辑
 from app.online_map import (TOKEN_KEY_PRESETS, append_query_params, build_tile_url,
-                            build_wms_url, method_label, method_short,
+                            build_wms_url, fetch_bytes, method_label, method_short,
                             online_raster_info, parse_headers, parse_params,
                             prepare_config, validate_config, world_to_mercator)
 
@@ -467,6 +467,56 @@ try:
 finally:
     rv.fetch_bytes = old_fetch
     win.close()
+
+print("[8] 网络短暂失败重试一次")
+import app.online_map as om
+
+
+class _Resp:
+    def __init__(self, data):
+        self.data = data
+
+    def read(self, n=-1):
+        return self.data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+old_urlopen = om.urlopen
+old_sleep = om.time.sleep
+state = {"n": 0}
+
+
+def flaky_urlopen(req, timeout=None):
+    state["n"] += 1
+    if state["n"] == 1:
+        raise OSError("temporary network failure")
+    return _Resp(b"tile-bytes")
+
+
+om.urlopen = flaky_urlopen
+om.time.sleep = lambda s: None
+try:
+    check("第一次失败后重试成功",
+          fetch_bytes("https://example.com/t.png"), b"tile-bytes")
+    check("失败后总共请求两次", state["n"], 2)
+
+    state["n"] = 0
+
+    def deny_urlopen(req, timeout=None):
+        state["n"] += 1
+        raise om.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+    om.urlopen = deny_urlopen
+    check("403 直接失败", fetch_bytes("https://example.com/t.png"), None)
+    check("403 不重试", state["n"], 1)
+finally:
+    om.urlopen = old_urlopen
+    om.time.sleep = old_sleep
 
 print()
 if FAIL:

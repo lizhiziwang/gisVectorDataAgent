@@ -14,12 +14,15 @@ sys.path.insert(0, str(ROOT))
 import numpy as np
 import geopandas as gpd
 
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app.engine import Layer
+from app.online_map import online_raster_info, tianditu_terrain_config
 from app.raster import RasterLayer, read_info
 from native.mapview3d import Map3DView
+import native.terrain3d as terrain3d
 
 FAILS = []
 
@@ -93,6 +96,73 @@ def main() -> int:
 
     view.close()
     QTest.qWait(80)
+    view.deleteLater()
+    app.processEvents()
+
+    # ------------------------------------------------------------ 无 DEM：全球球体
+    def fake_world(layer, vp, *args, **kwargs):
+        img = QImage(max(1, int(vp.width)), max(1, int(vp.height)),
+                     QImage.Format_ARGB32_Premultiplied)
+        img.fill(QColor(30, 90, 170, 255))
+        p = QPainter(img)
+        w, h = img.width(), img.height()
+        p.setPen(QColor(255, 255, 255, 255))
+        p.setBrush(QColor(40, 150, 70, 255))
+        for i in range(4):
+            p.drawRect(int(w * (0.05 + 0.25 * i)),
+                       int(h * (0.20 + 0.12 * (i % 2))),
+                       int(w * 0.16), int(h * 0.18))
+        p.end()
+        return img
+
+    cfg = tianditu_terrain_config()
+    base = RasterLayer("tdt", "天地图地形", online_raster_info(cfg),
+                       source=cfg["url"], op="online", online=cfg)
+    old_online = terrain3d._render_online_layer
+    terrain3d._render_online_layer = fake_world
+    globe_view = Map3DView()
+    try:
+        globe_view.resize(900, 650)
+        globe_view.show()
+        QTest.qWait(150)
+        check("球体 OpenGL 上下文有效", globe_view.isValid(), True)
+        if globe_view.isValid():
+            globe_view.set_layers([base], {"tdt": True},
+                                  fallback_extent=(104.0, 30.5, 104.1, 30.6))
+            globe_view.rebuild()
+            QTest.qWait(250)
+            gm = globe_view.scene_model()
+            check("无 DEM 只有在线底图 → 球体场景",
+                  bool(gm and gm.globe is not None), True)
+            check("球体模式不铺局部地面", globe_view._ground_count, 0)
+            cam = globe_view.camera_state()
+            check("球体相机围绕球心",
+                  tuple(round(v, 6) for v in cam["target"]), (0.0, 0.0, 0.0))
+            check("球体相机在球外",
+                  bool(gm and cam["distance"] > gm.globe.radius), True)
+            check("球体无 GL 错误", globe_view.gl_error(), "")
+            gimg = globe_view.grabFramebuffer()
+            check("球体抓帧成功", bool(gimg and not gimg.isNull()), True)
+            if gimg and not gimg.isNull():
+                arr = np.frombuffer(gimg.constBits(), dtype=np.uint8)
+                check("球体画面不是纯色", float(arr[::131].std()) > 0, True)
+                gimg.save(str(ROOT / "tmp" / "test3d_globe_gl.png"))
+            before = globe_view.camera_state()["distance"]
+            for _ in range(100):
+                globe_view.zoom_by(1.0)
+            check("球体缩近不会穿进球体",
+                  globe_view.camera_state()["distance"]
+                  >= gm.globe.radius * 1.02 - 1e-3, True)
+            globe_view.reset_view()
+            check("球体重置视角恢复距离",
+                  abs(globe_view.camera_state()["distance"] - before) < 1e-3, True)
+            check("球体重置视角无 GL 错误", globe_view.gl_error(), "")
+    finally:
+        terrain3d._render_online_layer = old_online
+        globe_view.close()
+        QTest.qWait(80)
+        globe_view.deleteLater()
+        app.processEvents()
     app.quit()
     print()
     if FAILS:

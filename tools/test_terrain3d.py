@@ -139,6 +139,31 @@ def main() -> int:
                                           scene_online.drape.height() // 2)
         check("在线底图重投影后颜色不变", (c.red(), c.green(), c.blue()),
               (12, 120, 222))
+        check("有 DEM 时仍是局部地形", scene_online.globe is None, True)
+
+        # 没有 DEM、只有在线底图时，三维基础应该是球体，而不是一块悬空矩形。
+        scene_globe = build_scene([base], {"base": True},
+                                  fallback_extent=(104.0, 30.5, 104.1, 30.6),
+                                  terrain_grid=32, drape_long_side=128,
+                                  vector_budget=0.1)
+        check("无 DEM 只有在线底图 → 球体", scene_globe.globe is not None, True)
+        check("球体模式没有 DEM", not scene_globe.terrain.has_dem, True)
+        check("球体贴图严格 2:1",
+              scene_globe.drape.width(), scene_globe.drape.height() * 2)
+        gc = scene_globe.drape.pixelColor(scene_globe.drape.width() // 2,
+                                          scene_globe.drape.height() // 2)
+        check("球体贴图有在线底图颜色", (gc.red(), gc.green(), gc.blue()),
+              (12, 120, 222))
+        gv, gi = scene_globe.globe.mesh()
+        radius = scene_globe.globe.radius
+        r = np.sqrt(gv[:, 0] ** 2 + gv[:, 1] ** 2 + gv[:, 2] ** 2)
+        check("球体顶点都在半径上", bool(np.allclose(r, radius, rtol=1e-5)), True)
+        check("球体法线朝外", bool((np.sum(gv[:, 0:3] * gv[:, 3:6], axis=1) > 0).all()), True)
+        check("球体 UV 在 0..1", (float(gv[:, 6].min()), float(gv[:, 6].max()),
+                                  float(gv[:, 7].min()), float(gv[:, 7].max())),
+              (0.0, 1.0, 0.0, 1.0))
+        check("球体索引覆盖全部顶点", (int(gi.min()), int(gi.max())),
+              (0, gv.shape[0] - 1))
     finally:
         terrain3d_module._render_online_layer = orig_online
 

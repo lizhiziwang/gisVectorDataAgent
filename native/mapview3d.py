@@ -5,7 +5,10 @@
 1. `terrain3d.build_scene()` 把 DEM 变成规则三角网，把可见图层画成正射贴图；
 2. 本控件用 OpenGL 3.3 Core 画：天空渐变 → 带光照/大气透视的地形网格；
 3. 相机是轨道式（ArcGIS Pro 的 Scene 默认也是围绕目标点旋转）：
-   左键拖动平移、右键/中键拖动旋转和俯仰、滚轮缩放、双击或「重置视角」复位。
+   局部地形：左键拖动平移、右键/中键拖动旋转和俯仰、滚轮缩放、双击或「重置视角」复位；
+   全球球体：左键/右键拖动都旋转球体、滚轮缩放、双击或「重置视角」复位。
+   没有 DEM、也没有本地图层时，默认底图是一个贴了全球影像的球体；有 DEM 或
+   本地数据时沿用局部地形，避免把本地细节压到低分辨率的全球贴图上。
 
 设计取舍
 --------
@@ -150,10 +153,22 @@ uniform vec3 uCamForward;
 uniform vec3 uSunDir;
 uniform float uTanHalfFov;
 uniform float uAspect;
+uniform int uGlobe;
 void main() {
     vec3 dir = normalize(uCamForward
         + uCamRight * (vNdc.x * uAspect * uTanHalfFov)
         + uCamUp * (vNdc.y * uTanHalfFov));
+    if (uGlobe == 1) {
+        // 全球场景出现在太空里；局部地形才用带地平线的天空渐变。
+        vec3 space = mix(vec3(0.012, 0.018, 0.035),
+                         vec3(0.040, 0.070, 0.125),
+                         smoothstep(-0.55, 0.90, dir.z));
+        float s = max(dot(dir, normalize(uSunDir)), 0.0);
+        space += vec3(1.0, 0.86, 0.62)
+                 * (pow(s, 64.0) * 0.55 + pow(s, 8.0) * 0.04);
+        fragColor = vec4(space, 1.0);
+        return;
+    }
     float h = clamp(dir.z * 0.5 + 0.5, 0.0, 1.0);
     vec3 zenith = vec3(0.10, 0.22, 0.42);
     vec3 mid = vec3(0.35, 0.56, 0.78);
@@ -234,6 +249,7 @@ class Map3DView(QOpenGLWidget):
         self._sun_alt = 42.0
         self._fitted = False
         self._camera_extent = None
+        self._camera_globe = False
 
         # GL 资源
         self._gl_fns = None
@@ -310,13 +326,15 @@ class Map3DView(QOpenGLWidget):
 
     def zoom_by(self, dz: float) -> None:
         """按钮/键盘缩放：dz>0 拉近，和 MapView.zoom_by 的符号一致。"""
-        self._distance = max(10.0, min(5e7, self._distance * (0.88 ** float(dz))))
+        self._distance = self._distance * (0.88 ** float(dz))
+        self._clamp_distance()
         self.update()
         self.viewChanged.emit()
 
     def reset_view(self) -> None:
         self._fitted = False
         self._fit_if_needed(force=True)
+        self._update_hud_values()
         self.update()
         self.viewChanged.emit()
 
@@ -333,6 +351,21 @@ class Map3DView(QOpenGLWidget):
 
     def gl_error(self) -> str:
         return self._gl_error
+
+    def _is_globe(self) -> bool:
+        return bool(self._model is not None and self._model.globe is not None)
+
+    def _pitch_limits(self) -> tuple[float, float]:
+        return (-85.0, 85.0) if self._is_globe() else (3.0, 89.0)
+
+    def _distance_limits(self) -> tuple[float, float]:
+        if self._is_globe():
+            return (max(1.0, float(self._model.globe.radius)) * 1.02, 5.0e7)
+        return (10.0, 5.0e7)
+
+    def _clamp_distance(self) -> None:
+        lo, hi = self._distance_limits()
+        self._distance = max(lo, min(hi, self._distance))
 
     # ------------------------------------------------------------------ 数据
     def _schedule_rebuild(self) -> None:
@@ -354,21 +387,35 @@ class Map3DView(QOpenGLWidget):
         if scene is None:
             self._model = None
             self._index_count = 0
+            self._fitted = False
+            self._camera_globe = False
             self._sub.setText("高程源：—")
+            self._hint.setText("左键平移 · 右键旋转 · 滚轮缩放 · 双击复位")
+            self._exag_slider.setEnabled(True)
             self.statusMessage.emit("三维场景：没有可显示的图层")
             self.update()
             return
         old_extent = self._camera_extent
+        old_globe = self._camera_globe
         self._model = scene
         self._camera_extent = tuple(round(v, 7) for v in scene.extent)
+        self._camera_globe = scene.globe is not None
         self._mesh_dirty = True
         self._tex_dirty = True
-        if old_extent != self._camera_extent or not self._fitted:
+        if (old_extent != self._camera_extent or old_globe != self._camera_globe
+                or not self._fitted):
             self._fitted = False
             self._fit_if_needed(force=True)
         self._update_hud_values()
-        dem = scene.dem_name or "未检测到 DEM（平地）"
-        self.statusMessage.emit(f"三维场景：地形「{dem}」 · 相机已就绪")
+        if scene.globe is not None:
+            self._hint.setText("左键旋转 · 滚轮缩放 · 双击复位")
+            self._exag_slider.setEnabled(False)
+            self.statusMessage.emit("三维场景：全球球体 · 相机已就绪")
+        else:
+            dem = scene.dem_name or "未检测到 DEM（平地）"
+            self._hint.setText("左键平移 · 右键旋转 · 滚轮缩放 · 双击复位")
+            self._exag_slider.setEnabled(True)
+            self.statusMessage.emit(f"三维场景：地形「{dem}」 · 相机已就绪")
         self.sceneBuilt.emit(scene)
         self.update()
 
@@ -387,6 +434,8 @@ class Map3DView(QOpenGLWidget):
     def _scene_radius(self) -> float:
         if self._model is None:
             return 10000.0
+        if self._model.globe is not None:
+            return max(1.0, float(self._model.globe.radius))
         t = self._model.terrain
         dx = float(np.max(np.abs(t.x))) if t.x.size else 0.0
         dy = float(np.max(np.abs(t.y))) if t.y.size else 0.0
@@ -395,6 +444,25 @@ class Map3DView(QOpenGLWidget):
 
     def _fit_if_needed(self, force: bool = False) -> None:
         if self._model is None:
+            return
+        if self._is_globe():
+            if not force and self._fitted:
+                return
+            g = self._model.globe
+            x0, y0, x1, y1 = self._model.extent
+            lon = 0.5 * (x0 + x1)
+            lat = 0.5 * (y0 + y1)
+            self._target = QVector3D(0.0, 0.0, 0.0)
+            self._yaw = (lon + 90.0) % 360.0
+            lo, hi = self._pitch_limits()
+            self._pitch = max(lo, min(hi, lat))
+            # 默认太阳放在可见半球的上方偏侧，否则球体正对镜头的一面可能正好
+            # 是夜半球，贴图会黑成一片。用户仍可用「方位/高度」滑块调整。
+            self._sun_az = (90.0 - lon - 35.0) % 360.0
+            self._sun_alt = max(10.0, min(75.0, lat + 15.0))
+            self._distance = (float(g.radius)
+                              / math.sin(math.radians(self._fov * 0.5)) * 1.12)
+            self._fitted = True
             return
         if not force and self._fitted:
             # 垂直夸张变了：目标高度要跟着调整，否则山体会跑出视野中心
@@ -411,7 +479,8 @@ class Map3DView(QOpenGLWidget):
 
     def _camera_basis(self):
         yaw = math.radians(self._yaw)
-        pitch = math.radians(max(3.0, min(89.0, self._pitch)))
+        lo, hi = self._pitch_limits()
+        pitch = math.radians(max(lo, min(hi, self._pitch)))
         direction = QVector3D(math.cos(pitch) * math.sin(yaw),
                               -math.cos(pitch) * math.cos(yaw),
                               math.sin(pitch))
@@ -483,7 +552,10 @@ class Map3DView(QOpenGLWidget):
         if model is None:
             self._index_count = 0
             return
-        verts, idx = model.terrain.mesh(self._exag)
+        if model.globe is not None:
+            verts, idx = model.globe.mesh()
+        else:
+            verts, idx = model.terrain.mesh(self._exag)
         # PySide6 的 glDrawElements 对索引指针（void*）的绑定有 bug，
         # 永远报 "wrong argument values"；这里直接把索引展开成三角顶点列表，
         # 走 glDrawArrays。256×256 网格多出约 14MB 顶点，换来的是稳定。
@@ -515,7 +587,7 @@ class Map3DView(QOpenGLWidget):
         裙边用同一分支，地形就不会像一块悬空的布。
         """
         model = self._model
-        if model is None:
+        if model is None or model.globe is not None:
             self._ground_count = 0
             return
         t = model.terrain
@@ -571,7 +643,9 @@ class Map3DView(QOpenGLWidget):
         tex = QOpenGLTexture(img, QOpenGLTexture.MipMapGeneration.GenerateMipMaps)
         tex.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear)
         tex.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
-        tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+        # 球面经度在 ±180° 接缝，横向重复采样才不会出现一条缝；局部地形仍夹边。
+        tex.setWrapMode(QOpenGLTexture.WrapMode.Repeat if model.globe is not None
+                        else QOpenGLTexture.WrapMode.ClampToEdge)
         self._texture = tex
         self._tex_dirty = False
 
@@ -604,6 +678,7 @@ class Map3DView(QOpenGLWidget):
 
         if self._model is None:
             return
+        globe = self._model.globe is not None
         eye, forward, right, up = self._camera_basis()
         radius = self._scene_radius()
         near = max(0.5, self._distance * 0.003)
@@ -627,6 +702,7 @@ class Map3DView(QOpenGLWidget):
             _uniform(self._sky_prog, "uTanHalfFov",
                      math.tan(math.radians(self._fov * 0.5)))
             _uniform(self._sky_prog, "uAspect", w / max(1, h))
+            _uniform(self._sky_prog, "uGlobe", 1 if globe else 0)
             self._sky_vao.bind()
             gl.glDrawArrays(GL_TRIANGLES, 0, 3)
             self._sky_vao.release()
@@ -635,30 +711,33 @@ class Map3DView(QOpenGLWidget):
             gl.glDepthMask(True)
             gl.glEnable(GL_DEPTH_TEST)
 
-        # 2) 地面 + 地形
+        # 2) 地面 + 地形（球体模式下这一步画的是球面网格）
         if self._index_count <= 0:
             return
         gl.glDisable(GL_CULL_FACE)
         prog = self._terrain_prog
         prog.bind()
+        has_dem = bool(self._model.terrain.has_dem and not globe)
+        has_tex = self._texture is not None
         _uniform(prog, "uMVP", vp)
         _uniform(prog, "uSunDir", sun)
         _uniform(prog, "uCamPos", eye)
-        _uniform(prog, "uHasDem", 1 if self._model.terrain.has_dem else 0)
-        _uniform(prog, "uHasTex", 1 if self._texture is not None else 0)
+        _uniform(prog, "uHasDem", 1 if has_dem else 0)
+        _uniform(prog, "uHasTex", 1 if has_tex else 0)
         _uniform(prog, "uTexOpacity", 1.0)
-        _uniform(prog, "uFogDensity", 0.14 / max(1.0, radius))
+        # 球体在太空里，不需要局部地形那种向地平线淡出的雾。
+        _uniform(prog, "uFogDensity", 0.0 if globe else 0.14 / max(1.0, radius))
         _uniform(prog, "uFogColor", QVector3D(0.76, 0.84, 0.88))
 
-        # 地面：无贴图、无高程色带，铺在地形下方向远处延伸
-        if self._ground_count > 0:
+        # 地面：无贴图、无高程色带，铺在地形下方向远处延伸。球体没有地面。
+        if self._ground_count > 0 and not globe:
             _uniform(prog, "uHasDem", 0)
             _uniform(prog, "uHasTex", 0)
             self._ground_vao.bind()
             gl.glDrawArrays(GL_TRIANGLES, 0, self._ground_count)
             self._ground_vao.release()
-            _uniform(prog, "uHasDem", 1 if self._model.terrain.has_dem else 0)
-            _uniform(prog, "uHasTex", 1 if self._texture is not None else 0)
+            _uniform(prog, "uHasDem", 1 if has_dem else 0)
+            _uniform(prog, "uHasTex", 1 if has_tex else 0)
 
         if self._texture is not None:
             self._texture.bind(0)
@@ -687,16 +766,19 @@ class Map3DView(QOpenGLWidget):
         dy = pos.y() - self._last_pos.y()
         self._last_pos = pos
         self._drag_moved += abs(dx) + abs(dy)
-        if self._drag == Qt.MouseButton.LeftButton and not (
-                e.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-            # 对齐 ArcGIS Pro：左键拖动平移，右键/中键拖动旋转和俯仰
+        if (self._drag == Qt.MouseButton.LeftButton
+                and not (e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                and not self._is_globe()):
+            # 局部地形：左键拖动平移，右键/中键拖动旋转和俯仰
             _eye, _fwd, right, up = self._camera_basis()
             scale = self._distance * 0.0012
             self._target += right * (-dx * scale)
             self._target += up * (dy * scale)
         else:
+            # 球体：左键也旋转，绕着球心转；右键/中键同理。
             self._yaw -= dx * 0.28
-            self._pitch = max(3.0, min(89.0, self._pitch + dy * 0.22))
+            lo, hi = self._pitch_limits()
+            self._pitch = max(lo, min(hi, self._pitch + dy * 0.22))
         self.update()
         e.accept()
 
@@ -710,7 +792,8 @@ class Map3DView(QOpenGLWidget):
 
     def wheelEvent(self, e):  # noqa: N802
         steps = e.angleDelta().y() / 120.0
-        self._distance = max(10.0, min(5e7, self._distance * (0.88 ** steps)))
+        self._distance = self._distance * (0.88 ** steps)
+        self._clamp_distance()
         self.update()
         self.viewChanged.emit()
         e.accept()
@@ -726,16 +809,20 @@ class Map3DView(QOpenGLWidget):
             self._yaw += 4.0
             self.update()
         elif key in (Qt.Key.Key_Up, Qt.Key.Key_W):
-            self._pitch = min(89.0, self._pitch + 3.0)
+            _lo, hi = self._pitch_limits()
+            self._pitch = min(hi, self._pitch + 3.0)
             self.update()
         elif key in (Qt.Key.Key_Down, Qt.Key.Key_S):
-            self._pitch = max(3.0, self._pitch - 3.0)
+            lo, hi = self._pitch_limits()
+            self._pitch = max(lo, self._pitch - 3.0)
             self.update()
         elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
-            self._distance = max(10.0, self._distance * 0.88)
+            self._distance *= 0.88
+            self._clamp_distance()
             self.update()
         elif key in (Qt.Key.Key_Minus):
-            self._distance = min(5e7, self._distance * 1.14)
+            self._distance *= 1.14
+            self._clamp_distance()
             self.update()
         else:
             super().keyPressEvent(e)
@@ -882,7 +969,11 @@ class Map3DView(QOpenGLWidget):
         except Exception:  # noqa: BLE001
             pass
         if self._model is not None:
-            self._sub.setText("高程源：" + (self._model.dem_name or "未检测到 DEM（平地）"))
+            if self._model.globe is not None:
+                self._sub.setText("场景：全球球体 · 未检测到 DEM")
+            else:
+                self._sub.setText("高程源："
+                                  + (self._model.dem_name or "未检测到 DEM（平地）"))
 
     def _place_hud(self):
         if not hasattr(self, "_hud"):

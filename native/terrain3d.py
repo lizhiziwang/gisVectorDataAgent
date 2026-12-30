@@ -39,6 +39,9 @@ from .rasterview import RasterViewPort, _build_rgba, _render_online_layer
 M_PER_DEG_LAT = 110540.0
 M_PER_DEG_LON = 111320.0
 
+#: 无 DEM 时的全球球体半径（米）。真实地球半径，不随视角缩放。
+DEFAULT_GLOBE_RADIUS = 6371000.0
+
 #: 三维视图里贴图/网格的默认分辨率。贴图 1024 在 1440 宽窗口上约 1.4x 采样，
 #: 再往上加只增加 CPU 构图时间，看不出差别。
 DEFAULT_TERRAIN_GRID = 256
@@ -262,6 +265,53 @@ class Terrain:
         if not parts:
             return np.empty((0, 9), dtype=np.float32)
         return np.concatenate(parts, axis=0)
+
+
+@dataclass
+class Globe:
+    """全球球体：无 DEM 时三维场景的基础，不再是悬空的矩形平地。
+
+    顶点布局与 `Terrain.mesh()` 完全一致（9 float），因此渲染层可以复用同一套
+    地形着色器和贴图管线；球面法线朝外，UV 就是等距经纬度（u 向东、v 向北）。
+    """
+
+    radius: float = DEFAULT_GLOBE_RADIUS
+    lon_segments: int = 128
+    lat_segments: int = 64
+
+    def mesh(self) -> tuple[np.ndarray, np.ndarray]:
+        nlon = max(8, int(self.lon_segments))
+        nlat = max(4, int(self.lat_segments))
+        lon = np.linspace(-math.pi, math.pi, nlon + 1)
+        lat = np.linspace(-math.pi / 2.0, math.pi / 2.0, nlat + 1)
+        lon2, lat2 = np.meshgrid(lon, lat)
+        clat = np.cos(lat2)
+        x = clat * np.cos(lon2)
+        y = clat * np.sin(lon2)
+        z = np.sin(lat2)
+        unit = np.stack([x, y, z], axis=-1)
+        verts = np.empty(unit.shape[:2] + (9,), dtype=np.float32)
+        verts[..., 0:3] = unit * float(self.radius)
+        verts[..., 3:6] = unit
+        verts[..., 6] = (lon2 + math.pi) / (2.0 * math.pi)
+        verts[..., 7] = (lat2 + math.pi / 2.0) / math.pi
+        verts[..., 8] = 0.0
+
+        ii, jj = np.meshgrid(np.arange(nlat, dtype=np.int64),
+                             np.arange(nlon, dtype=np.int64), indexing="ij")
+        a = ii * (nlon + 1) + jj
+        b = a + 1
+        c = a + (nlon + 1)
+        d = c + 1
+        # 从球外看逆时针，法线朝外；顶点/索引布局与 Terrain 相同。
+        idx = np.empty((nlat, nlon, 6), dtype=np.uint32)
+        idx[..., 0] = a
+        idx[..., 1] = b
+        idx[..., 2] = c
+        idx[..., 3] = b
+        idx[..., 4] = d
+        idx[..., 5] = c
+        return verts.reshape(-1, 9), idx.reshape(-1)
 
 
 def _flat_terrain(extent: tuple, n: int = 128) -> Terrain:
@@ -659,9 +709,16 @@ def _draw_vector(p: QPainter, lay, extent, w: int, h: int, deadline: float) -> N
 # --------------------------------------------------------------------------- 构图
 def render_drape(layers, extent: tuple, long_side: int = DEFAULT_DRAPE_SIZE,
                  exclude_id: str | None = None,
-                 budget: float = DEFAULT_VECTOR_BUDGET) -> tuple[QImage, tuple[int, int]]:
-    """把可见图层按顺序画成正射贴图（透明底）。返回 (图, (宽, 高))。"""
-    w, h = drape_size(extent, long_side)
+                 budget: float = DEFAULT_VECTOR_BUDGET,
+                 size: tuple[int, int] | None = None) -> tuple[QImage, tuple[int, int]]:
+    """把可见图层按顺序画成正射贴图（透明底）。返回 (图, (宽, 高))。
+
+    `size` 用于需要严格 2:1 等距经纬度的全球球体贴图；不给时按局部米制比例算。
+    """
+    if size is not None:
+        w, h = max(1, int(size[0])), max(1, int(size[1]))
+    else:
+        w, h = drape_size(extent, long_side)
     img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
     img.fill(Qt.GlobalColor.transparent)
     if not layers:
@@ -713,6 +770,8 @@ class SceneModel:
     dem_name: str
     visible_ids: tuple[str, ...]
     title: str = ""
+    #: 非 None 时渲染全球球体（无 DEM 且没有本地矢量/栅格图层）。
+    globe: Globe | None = None
 
     @property
     def has_drape(self) -> bool:
@@ -727,13 +786,17 @@ def build_scene(layers, visible: dict | None = None,
     """根据可见图层构建三维场景。
 
     · 有 DEM：地形起伏 + 其余可见图层作为贴图；
-    · 没有 DEM：优先用调用方给的当前二维视野（fallback_extent），没有视野时用所有
-      可见图层的范围做一块平地（类似 ArcGIS Pro 的「无高程源的 3D 场景」）；
-    · 什么都没有但给定了 fallback_extent：一块空平地（让用户至少看到相机视角）。
+    · 没有 DEM 且可见图层只有在线底图：渲染可旋转的全球球体，底图按全球
+      等距经纬度贴到球面（ArcGIS Pro 的 Global Scene 基础）；
+    · 没有 DEM 但有本地矢量/栅格：保留局部平地，避免把局部要素压进全球
+      低分辨率贴图里；
+    · 什么都没有但给定了 fallback_extent：空球体（让用户至少看到相机视角）。
     """
     visible = dict(visible or {})
     vis = [l for l in (layers or []) if visible.get(getattr(l, "id", ""), True)]
     dem = pick_dem_layer(vis)
+    local_layers = [l for l in vis if not getattr(l, "online", None)]
+    use_globe = dem is None and not local_layers
     extent = None
     if dem is not None:
         extent = _layer_bounds(dem)
@@ -753,12 +816,27 @@ def build_scene(layers, visible: dict | None = None,
     if terrain is None:
         terrain = _flat_terrain(extent, max(16, min(128, int(terrain_grid))))
         dem = None
-    try:
-        drape, ds = render_drape(vis, terrain.extent, drape_long_side,
-                                 exclude_id=getattr(dem, "id", None) if dem else None,
-                                 budget=vector_budget)
-    except Exception:  # noqa: BLE001
-        drape, ds = None, (0, 0)
+    globe = None
+    if use_globe:
+        globe = Globe(radius=DEFAULT_GLOBE_RADIUS)
+        # 球面贴图严格 2:1（等距经纬度）。全球视图只需要 z=2 的 16 张瓦片；
+        # 再往上取 64 张既慢又容易被天地图限速。1280×640 的贴图在 1080p
+        # 的球体上已经够用，且严格保持 2:1。
+        gw = min(1280, max(512, int(drape_long_side) * 2))
+        gh = max(256, gw // 2)
+        try:
+            drape, ds = render_drape(vis, (-180.0, -90.0, 180.0, 90.0),
+                                     long_side=gw, exclude_id=None,
+                                     budget=vector_budget, size=(gw, gh))
+        except Exception:  # noqa: BLE001
+            drape, ds = None, (0, 0)
+    else:
+        try:
+            drape, ds = render_drape(vis, terrain.extent, drape_long_side,
+                                     exclude_id=getattr(dem, "id", None) if dem else None,
+                                     budget=vector_budget)
+        except Exception:  # noqa: BLE001
+            drape, ds = None, (0, 0)
     if drape is not None and drape.isNull():
         drape = None
     title = str(getattr(dem, "name", "") or "") if dem is not None else ""
@@ -771,4 +849,5 @@ def build_scene(layers, visible: dict | None = None,
         dem_name=title,
         visible_ids=tuple(str(getattr(l, "id", "")) for l in vis),
         title=title,
+        globe=globe,
     )
