@@ -249,7 +249,7 @@ class Terrain:
             verts[:, 3:6] = np.asarray(normal, dtype=np.float32)
             return verts
 
-        xs, ys, z = self.x, self.y, self.h * ex
+        xs, ys = self.x, self.y
         parts = [
             edge(xs, np.full_like(xs, ys[0]), z[0, :], (0.0, -1.0, 0.0)),
             edge(np.full_like(ys, xs[-1]), ys, z[:, -1], (1.0, 0.0, 0.0)),
