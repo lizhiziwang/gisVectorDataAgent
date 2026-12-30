@@ -73,6 +73,14 @@ def main() -> int:
         b = win.map._view_lonlat_rect()
         check("全图不被在线底图拉到全球",
               (b[2] - b[0]) < 30 and (b[3] - b[1]) < 30, True)
+        # 旧会话/手动拖拽可能把默认底图放到数据上面；进入三维要压回最底层，
+        # 否则三维贴图只看见底图、看不见矢量/影像。
+        ids = [l.id for l in win.store.layers.values()]
+        win.store.reorder([i for i in ids if i != base.id] + [base.id])
+        win.refresh_layers(fit=False)
+        check("测试前底图被挪到最上面", list(win.store.layers)[-1], base.id)
+        win._ensure_3d_terrain_base()
+        check("旧会话底图会被压回最底层", list(win.store.layers)[0], base.id)
 
     if app.platformName() in ("offscreen", "minimal"):
         # 没有 GL：必须自动退回二维，不能留下空白页 / 勾着按钮

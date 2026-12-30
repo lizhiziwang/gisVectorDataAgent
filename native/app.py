@@ -1926,6 +1926,11 @@ class MainWindow(QMainWindow):
             cfg = getattr(lay, "online", None) or {}
             url = str(cfg.get("url", "") or "").lower()
             if "tianditu.gov.cn" in url and "/ter_w/" in url:
+                # 已存在也保证它在最底层：旧的会话/手动拖拽可能把它放在
+                # 矢量或影像上面，三维贴图就会只看见底图、看不见数据。
+                if list(self.store.layers)[0] != lay.id:
+                    self.store.reorder([lay.id])
+                    self.refresh_layers(fit=False)
                 return
         try:
             from app.online_map import online_raster_info, tianditu_terrain_config

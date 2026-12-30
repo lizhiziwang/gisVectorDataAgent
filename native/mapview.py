@@ -1841,12 +1841,14 @@ class MapView(QWidget):
     def fit_all(self) -> None:
         b = None
         need_bounds = False
+        has_online = False
         for lay in self.layers:
             if not self.visible.get(lay.id, True):
                 continue
             # 在线底图（尤其全球瓦片）覆盖全世界，不能参与「缩放至全部图层」，
             # 否则一旦加载底图，全图就永远跳到全球范围。
             if getattr(lay, "online", None):
+                has_online = True
                 continue
             c = self._cache.get(lay.id)
             if c is not None and c.provider is not None and c.extent is None:
@@ -1866,6 +1868,11 @@ class MapView(QWidget):
             if need_bounds:
                 # 先不跳到默认中国范围；等后台范围回来后再 fit_all 一次
                 self._fit_all_pending = True
+                return
+            if has_online:
+                # 只有在线底图时保持当前视野：底图覆盖全球，自动跳到默认中国
+                # 范围反而会把用户刚定位的地方弄丢（进入三维加默认底图时也会
+                # 触发这里）。
                 return
             self.fit_bounds(74, 18, 135.5, 53.5, pad=0.02)
         else:

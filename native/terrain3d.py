@@ -419,8 +419,11 @@ def _mercator_to_plate(img: QImage, extent: tuple, w: int, h: int) -> QImage | N
     arr = arr[:, :sw * 4].reshape(sh, sw, 4)
     dst = (arr[r0].astype(np.float32) * (1.0 - frac)
            + arr[r1].astype(np.float32) * frac).clip(0, 255)
-    out = QImage(np.rint(dst).astype(np.uint8).tobytes(), w, h, w * 4,
-                 QImage.Format_ARGB32_Premultiplied)
+    # 先落成连续 numpy 缓冲再交给 QImage。QImage 不接管内存，缓冲必须在
+    # copy() 之前一直活着；直接把 tobytes() 临时对象塞给构造函数，构造函数
+    # 返回后临时对象就被释放，copy 时可能读到已回收内存，贴图表现为花屏/空白。
+    data = np.ascontiguousarray(np.rint(dst).astype(np.uint8))
+    out = QImage(data.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied)
     return out.copy()
 
 

@@ -454,6 +454,16 @@ try:
     check("图层信息显示请求头数", "自定义请求头：1 项" in info_text, True)
     check("图层信息显示 Token 已配置", "Token：已配置" in info_text, True)
     check("图层信息不泄露 Token 值", "SECRET_TOKEN" not in info_text, True)
+
+    # 只有在线底图时「全图」不能跳回默认中国范围，否则三维在空场景里
+    # 进入后会用错视野范围。
+    win.map.fit_bounds(-12, 34, 32, 62)
+    before = win.map._view_lonlat_rect()
+    win.map.fit_all()
+    after = win.map._view_lonlat_rect()
+    check("只有在线底图时全图保持当前视野",
+          abs(after[0] - before[0]) < 1e-6 and
+          abs(after[2] - before[2]) < 1e-6, True)
 finally:
     rv.fetch_bytes = old_fetch
     win.close()
