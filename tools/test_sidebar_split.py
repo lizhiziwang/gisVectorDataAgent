@@ -30,17 +30,18 @@ _real_load_cfg = app_mod.load_cfg
 def _boot_load():
     cfg = dict(_real_load_cfg())
     cfg.pop("sidebar_split", None)
+    cfg.pop("data_panel_collapsed", None)     # 从「展开」开始，收起状态另有专段测
     return cfg
 
 
 app_mod.load_cfg = _boot_load
 try:
     win = MainWindow()
+    win.resize(1400, 900)
+    win.show()                  # showEvent 里还会 _restore_sidebar_split 一次，
+    app.processEvents()         # 所以假配置要一直挂着到窗口显示完
 finally:
     app_mod.load_cfg = _real_load_cfg
-win.resize(1400, 900)
-win.show()
-app.processEvents()
 
 split = win.side_split
 ok_struct = (isinstance(split, SideSplitter) and isinstance(split, QSplitter)
@@ -92,6 +93,7 @@ store = {}
 
 def fake_load():
     cfg = dict(real_load())
+    cfg.pop("data_panel_collapsed", None)      # 收起状态由测试自己往 store 里塞
     cfg.update(store)
     return cfg
 
@@ -128,16 +130,70 @@ try:
 finally:
     app_mod.load_cfg, app_mod.save_cfg = real_load, real_save
 
+# 收起 / 展开：页签右侧的按钮把下半块压到只剩页签那一行（写盘走内存假配置）
+bar_h = win.data_tabs.tabBar().sizeHint().height() + 2
+app_mod.load_cfg, app_mod.save_cfg = fake_load, fake_save
+try:
+    store.clear()
+    store["sidebar_split"] = list(split.sizes())
+    before = list(split.sizes())
+    win.data_btn.click()
+    app.processEvents()
+    collapsed_sizes = list(split.sizes())
+    ok_collapse = (win.data_collapsed is True
+                   and collapsed_sizes[1] <= bar_h + 2
+                   and collapsed_sizes[0] > before[0]
+                   and win.data_tabs.maximumHeight() == win.data_tabs.minimumHeight())
+    print(f"点「收起」：{before} → {collapsed_sizes}（页签行 {bar_h}px），按钮文案 "
+          f"{win.data_btn.text()!r} → {'OK' if ok_collapse else '没收起 !!'}")
+
+    win.data_btn.click()
+    app.processEvents()
+    restored_sizes = list(split.sizes())
+    ok_expand = (win.data_collapsed is False
+                 and restored_sizes[1] >= SideSplitter.MIN_BOTTOM
+                 and win.data_btn.text().startswith("收起"))
+    print(f"点「展开」：{restored_sizes} → {'OK' if ok_expand else '没展开 !!'}")
+
+    # 收起时不许把「收起后的高度」写进配置，否则下次打开就只剩一条缝
+    store["sidebar_split"] = list(restored_sizes)
+    win.toggle_data_panel(False)
+    app.processEvents()
+    win._save_sidebar_split()
+    ok_keep = ([int(x) for x in (store.get("sidebar_split") or [])]
+               == [int(x) for x in restored_sizes])
+    print(f"收起时保留原比例：{store.get('sidebar_split')} → {'OK' if ok_keep else '被覆盖 !!'}")
+
+    # 收起状态要能跨会话恢复（收起着、页签行高、按钮写着「展开」）
+    store["data_panel_collapsed"] = True
+    win.data_collapsed = False          # 模拟刚启动：界面还没应用收起状态
+    win._apply_data_collapsed()
+    app.processEvents()
+    win._restore_sidebar_split()
+    app.processEvents()
+    ok_persist = (win.data_collapsed is True
+                  and win.data_tabs.maximumHeight() <= bar_h + 2
+                  and win.data_btn.text().startswith("展开"))
+    print(f"恢复收起状态：collapsed={win.data_collapsed}，"
+          f"maxH={win.data_tabs.maximumHeight()} → {'OK' if ok_persist else '没恢复 !!'}")
+    win.toggle_data_panel(True)
+    app.processEvents()
+finally:
+    app_mod.load_cfg, app_mod.save_cfg = real_load, real_save
+
 # 坏值不能把界面搞坏：normalize 会丢掉不合理的高度
 from app.config import normalize
 bad = normalize({"sidebar_split": ["x", None]})
 ok_bad = "sidebar_split" not in bad
 good = normalize({"sidebar_split": [400, 300]})
 ok_good = good.get("sidebar_split") == [400, 300]
-print(f"配置校验：坏值丢弃={ok_bad}，好值保留={ok_good}")
+ok_flag = (normalize({"data_panel_collapsed": 1}).get("data_panel_collapsed") is True
+           and normalize({}).get("data_panel_collapsed") is False)
+print(f"配置校验：坏值丢弃={ok_bad}，好值保留={ok_good}，收起标记={ok_flag}")
 
 ok = (ok_struct and ok_init and ok_drag and ok_min and ok_reset and ok_save
-      and ok_restore and ok_debounce and ok_bad and ok_good)
+      and ok_restore and ok_debounce and ok_bad and ok_good
+      and ok_collapse and ok_expand and ok_keep and ok_persist and ok_flag)
 print("\n结论:", "PASS" if ok else "FAIL")
 win.close()
 sys.exit(0 if ok else 1)

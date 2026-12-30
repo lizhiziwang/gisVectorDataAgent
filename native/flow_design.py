@@ -21,17 +21,17 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QF
                                QFrame, QGraphicsItem, QGraphicsObject, QGraphicsPathItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit,
                                QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-                               QSizePolicy, QSpinBox, QTextBrowser, QTreeWidget,
+                               QSizePolicy, QSpinBox, QTextBrowser, QTextEdit, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from app.config import load_cfg
+from app.config import load_cfg, save_cfg
 from app.flow import (INPUT_TOOL, LAYER_PORTS, PORT_LABELS, design_flow, execute_flow,
                       layer_ports, new_flow, normalize_flow, tool_desc, tool_title,
                       topo_order, validate_flow)
 from app.tool_catalog import tool_tree
 from app.tool_registry import REGISTRY
 
-from .chat import Worker
+from .chat import Worker, _InputResizeHandle
 from .theme import COLORS
 
 FLOW_MIME = "application/x-gis-flow-tool"
@@ -71,10 +71,37 @@ QScrollArea#flowPropsScroll { background: transparent; border: none; }
 QWidget#flowPropsBody { background: transparent; }
 QLineEdit#flowName { background: #ffffff; }
 QComboBox#flowLayerCombo { min-height: 20px; }
+/* Agent 搭流程的输入区：和主界面同款圆角白框 + 多行输入，上面一条可拖的把手 */
+QFrame#flowComposer { background: #ffffff; border: 1px solid #ddd8ca; border-radius: 10px; }
+QFrame#flowComposer:focus-within { border-color: #d0c9b7; }
+QTextEdit#flowChatInput {
+    background: transparent; border: none; padding: 2px 0px;
+    font-size: 12px; color: #43413c;
+}
+QTextEdit#flowChatInput:focus { border: none; }
+QFrame#vResizeHandle { background: transparent; border-top: 1px solid #e7e3d8; }
+QFrame#vResizeHandle:hover { background: #f0ece1; border-top: 1px solid #d97757; }
 """
 
 
 # --------------------------------------------------------------------------- 小工具
+class FlowChatInput(QTextEdit):
+    """Agent 搭流程的多行输入框：Enter 发送、Shift+Enter 换行。
+
+    原来是单行 QLineEdit，一长串需求只能挤在一行里左右滚；换成多行的，
+    再配一条可上下拖的把手，和主界面的对话输入框保持一致。
+    """
+
+    submitted = Signal()
+
+    def keyPressEvent(self, e):  # noqa: N802
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and not (e.modifiers() & Qt.ShiftModifier):
+            self.submitted.emit()
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+
 def _elide(text: str, width: int, font: QFont | None = None) -> str:
     fm = QFontMetrics(font) if font is not None else None
     if fm is None:
@@ -299,14 +326,16 @@ class FlowNodeItem(QGraphicsObject):
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):  # noqa: N802
-        if self.dialog.dragging_edge_from is self:
+        # 注意：这里必须能安全地退回基类实现——节点的拖动位移就是由
+        # QGraphicsItem::mouseMoveEvent 完成的，任何异常都会让节点「拖不动」。
+        if getattr(self.dialog, "dragging_edge_from", None) is self:
             self.dialog.update_temp_edge(self, e.scenePos())
             e.accept()
             return
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):  # noqa: N802
-        if self.dialog.dragging_edge_from is self:
+        if getattr(self.dialog, "dragging_edge_from", None) is self:
             self.dialog.finish_edge(self, e.scenePos())
             e.accept()
             return
@@ -657,12 +686,17 @@ class FlowDesignDialog(QDialog):
         self._statuses: dict[str, tuple[str, str]] = {}
         self._dirty = False
         self._loading = False
+        self._suppress_props = False
         self._closed = False
         self._runner: FlowRunThread | None = None
         self._design_worker: Worker | None = None
         self._chat_history: list[dict] = []
         self._add_count = 0
         self._run_created: list[dict] = []
+        # 连线拖拽的临时状态：必须在这里初始化，否则节点拖动时
+        # FlowNodeItem.mouseMoveEvent 会因属性缺失抛异常，节点就动不了。
+        self.dragging_edge_from: FlowNodeItem | None = None
+        self._temp_edge: QGraphicsPathItem | None = None
 
         self._build()
         self._restore_last()
@@ -883,17 +917,37 @@ class FlowDesignDialog(QDialog):
         self.chat_options.setVisible(False)
         vl.addWidget(self.chat_options)
 
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        self.chat_input = QLineEdit()
+        # 输入区：和主界面同款 —— 圆角白框 + 多行输入（Enter 发送 / Shift+Enter 换行），
+        # 上面一条把手可以上下拖高，写长需求不用挤在一行里左右滚。
+        self.chat_handle = _InputResizeHandle(
+            on_height=self._on_chat_input_height,
+            get_height=lambda: self.chat_input.height(),
+            on_commit=self._save_chat_input_height)
+        self.chat_handle.MIN_H = 52          # 这儿的输入框更高/更矮都合适，单独放宽
+        self.chat_handle.MAX_H = 260
+        self.chat_handle.DEFAULT_H = 64
+        vl.addWidget(self.chat_handle)
+
+        composer = QFrame()
+        composer.setObjectName("flowComposer")
+        cbox = QVBoxLayout(composer)
+        cbox.setContentsMargins(10, 7, 7, 7)
+        cbox.setSpacing(4)
+        self.chat_input = FlowChatInput()
+        self.chat_input.setObjectName("flowChatInput")
         self.chat_input.setPlaceholderText("例如：对地块做 500 米缓冲区，再按类型统计面积")
-        self.chat_input.returnPressed.connect(self.send_chat)
-        row.addWidget(self.chat_input, 1)
+        self.chat_input.submitted.connect(self.send_chat)
+        self.chat_input.setFixedHeight(self._chat_input_height())
+        cbox.addWidget(self.chat_input)
+        srow = QHBoxLayout()
+        srow.setSpacing(6)
+        srow.addStretch(1)
         self.btn_send = QPushButton("发送")
         self.btn_send.setObjectName("primary")
         self.btn_send.clicked.connect(self.send_chat)
-        row.addWidget(self.btn_send)
-        vl.addLayout(row)
+        srow.addWidget(self.btn_send)
+        cbox.addLayout(srow)
+        vl.addWidget(composer)
 
         self.chat_hint = QLabel("说清图层和要做的处理即可；生成后会替换当前画布。")
         self.chat_hint.setObjectName("flowHint")
@@ -1002,8 +1056,7 @@ class FlowDesignDialog(QDialog):
         self.flow.setdefault("nodes", []).append(node)
         item = self._create_node_item(node)
         self._statuses.setdefault(node["id"], ("idle", ""))
-        self.scene.clearSelection()
-        item.setSelected(True)
+        self._select_only(item)
         self._refresh_props(item)
         self.mark_dirty()
         self.set_status(f"已添加「{item.title}」，拖动右侧输出口连线，或在属性面板里选图层。")
@@ -1040,6 +1093,9 @@ class FlowDesignDialog(QDialog):
                 edge.update_path()
 
     def begin_edge(self, src: FlowNodeItem) -> None:
+        if self._temp_edge is not None:          # 上一次没落的连线先收掉
+            self.scene.removeItem(self._temp_edge)
+            self._temp_edge = None
         self.dragging_edge_from = src
         path = QPainterPath(src.mapToScene(src.output_port_pos()))
         self._temp_edge = QGraphicsPathItem(path)
@@ -1154,8 +1210,7 @@ class FlowDesignDialog(QDialog):
                  "x": float(src.get("x", 0)) + 28, "y": float(src.get("y", 0)) + 28}
         self.flow.setdefault("nodes", []).append(clone)
         new_item = self._create_node_item(clone)
-        self.scene.clearSelection()
-        new_item.setSelected(True)
+        self._select_only(new_item)
         self._refresh_props(new_item)
         self.mark_dirty()
         self.set_status("已复制节点（连线不复制）。")
@@ -1210,9 +1265,11 @@ class FlowDesignDialog(QDialog):
         def drop(w) -> None:
             if w is None:
                 return
-            # setParent(None) 立即从界面摘掉；只 deleteLater 时，事件循环没转之前
-            # 旧控件还会留在原位，看起来像表单「重影」。
-            w.setParent(None)
+            # 只 hide + deleteLater，别 setParent(None)：摘父会让控件变成顶层窗口，
+            # 下一轮布局/显示时被当成独立窗口 show 出来——表现就是加节点时冒出
+            # 一堆小弹窗。hide() 已经能立刻从界面消失（隐藏控件不参与布局），
+            # deleteLater 负责回收，控件始终保持 props_body 的子控件身份。
+            w.hide()
             w.deleteLater()
 
         while self.props_layout.count():
@@ -1302,6 +1359,14 @@ class FlowDesignDialog(QDialog):
         # 名称改了但表单别重建（会抢焦点），只更新标题标签
         _ = item
 
+    def _fit_combo(self, combo: QComboBox) -> QComboBox:
+        """让下拉框按面板宽度收缩：不然选项一长，最小宽度就把属性面板撑爆、右边被窗口切掉。"""
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
+        combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        combo.setMinimumWidth(90)
+        return combo
+
     def _layer_combo(self, item: FlowNodeItem, port: str, required: bool) -> QComboBox:
         combo = QComboBox()
         combo.setObjectName("flowLayerCombo")
@@ -1310,7 +1375,7 @@ class FlowDesignDialog(QDialog):
             src_title = self._node_items[sources[0]].title if sources[0] in self._node_items else sources[0]
             combo.addItem(f"← 来自上游「{src_title}」", "")
             combo.setEnabled(False)
-            return combo
+            return self._fit_combo(combo)
         combo.addItem("（未选择）", "")
         if self.store is not None:
             for lay in reversed(list(self.store.layers.values())):
@@ -1328,7 +1393,7 @@ class FlowDesignDialog(QDialog):
                     combo.setCurrentIndex(combo.count() - 1)
         combo.currentIndexChanged.connect(
             lambda _i, c=combo, it=item, p=port: self._set_layer_arg(c, it, p))
-        return combo
+        return self._fit_combo(combo)
 
     def _set_layer_arg(self, combo: QComboBox, item: FlowNodeItem, port: str) -> None:
         value = combo.currentData() or ""
@@ -1340,9 +1405,47 @@ class FlowDesignDialog(QDialog):
         item.update()
         self.mark_dirty()
 
+    def _name_combo(self, item: FlowNodeItem, value) -> QComboBox:
+        """「另存图层名」下拉：空 = 就地改，已有图层名可点选，也能自己敲一个。"""
+        combo = QComboBox()
+        combo.setObjectName("flowLayerCombo")
+        combo.setEditable(True)
+        combo.addItem("（留空 = 就地改原图层）", "")
+        if self.store is not None:
+            for lay in reversed(list(self.store.layers.values())):
+                if not getattr(lay, "is_raster", False):
+                    combo.addItem(lay.name, lay.name)
+        cur = "" if value is None else str(value)
+        combo.setCurrentIndex(0)
+        if cur:
+            idx = combo.findData(cur)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setEditText(cur)
+        combo.setToolTip("留空＝直接改上游那个图层；选/填名字＝另存成新图层（重名会自动加 _2）")
+        combo.activated.connect(
+            lambda _i, c=combo, n=item.node, it=item: self._commit_name_arg(c, n, it))
+        if combo.lineEdit() is not None:
+            combo.lineEdit().editingFinished.connect(
+                lambda c=combo, n=item.node, it=item: self._commit_name_arg(c, n, it))
+        return self._fit_combo(combo)
+
+    def _commit_name_arg(self, combo: QComboBox, node: dict, item: FlowNodeItem) -> None:
+        # 下拉项的数据就是图层名本身，所以直接用编辑框里的文字：
+        # 选中=图层名，手打=新名字，选回第一项=清空（就地改）。
+        text = combo.currentText().strip()
+        if text == combo.itemText(0):
+            text = ""
+        self._set_arg(node, "name", text, item)
+
     def _param_editor(self, item: FlowNodeItem, pname: str, param) -> QWidget:
         args = item.node.setdefault("args", {})
         value = args.get(pname)
+        if pname == "name" and param.type == "string":
+            # 「另存图层名」：可下拉选已有图层名（省得手打），也能直接敲新名字。
+            # 选已有图层名 = 另存成同名的另一层（重名由 Store 自动加 _2）。
+            return self._name_combo(item, value)
         if param.enum:
             w = QComboBox()
             for opt in param.enum:
@@ -1462,8 +1565,23 @@ class FlowDesignDialog(QDialog):
             self.props_layout.addWidget(lab)
 
     def _on_selection_changed(self) -> None:
+        if self._loading or self._suppress_props:
+            return
         selected = [i for i in self.scene.selectedItems() if isinstance(i, FlowNodeItem)]
         self._refresh_props(selected[-1] if selected else None)
+
+    def _select_only(self, item: FlowNodeItem) -> None:
+        """只改选中状态，别让 selectionChanged 顺手重建一遍属性面板。
+
+        调用方紧接着会显式 `_refresh_props(item)`；不让信号先建一份再拆掉，
+        既省一遍控件创建，也少一批刚建好就销毁的表单控件。
+        """
+        self._suppress_props = True
+        try:
+            self.scene.clearSelection()
+            item.setSelected(True)
+        finally:
+            self._suppress_props = False
 
     # ---------------------------------------------------------------- 文件
     def _confirm_discard(self, prefix: str) -> bool:
@@ -1671,6 +1789,16 @@ class FlowDesignDialog(QDialog):
             self.set_status("执行中断：" + str(res.get("error") or "")[:60])
 
         created = res.get("created") or []
+        # 流程里的修复/计算类节点是就地改图层的，旧数据在 store.edit_log 里；
+        # 这场流程结束后推一条撤销记录，别留给下一次对话去「撤销」。
+        edits = self.store.take_edit_log() if self.win is not None else []
+        if edits:
+            try:
+                self.win._push_undo({"kind": "edit", "items": edits})
+                for it in edits:
+                    self.win.map.drop_cache(it["id"])
+            except Exception as e:              # noqa: BLE001
+                self._log(f"记录撤销失败：{e}")
         if self.win is not None and created:
             try:
                 acts = [(m["id"], self.store.get(m["id"])) for m in created]
@@ -1705,7 +1833,8 @@ class FlowDesignDialog(QDialog):
             it = self.chat_options_layout.takeAt(0)
             w = it.widget()
             if w is not None:
-                w.setParent(None)
+                # 同 _clear_props：只隐藏 + 延后删除，别把按钮变成顶层窗口
+                w.hide()
                 w.deleteLater()
         options = [o for o in (options or []) if o.strip()][:5]
         self.chat_options.setVisible(bool(options))
@@ -1717,12 +1846,33 @@ class FlowDesignDialog(QDialog):
             self.chat_options_layout.addWidget(b)
         self.chat_options_layout.addStretch(1)
 
+    # ------------------------------------------------------ 输入框高度（可拖）
+    def _chat_input_height(self) -> int:
+        """输入框高度：从本地设置读，夹在可拖范围内（默认两行 64）。"""
+        try:
+            h = int(load_cfg().get("flow_chat_input_height") or 0)
+        except Exception:
+            h = 0
+        return max(52, min(260, h or 64))
+
+    def _on_chat_input_height(self, height: int) -> None:
+        self.chat_input.setFixedHeight(max(52, min(260, int(height))))
+
+    def _save_chat_input_height(self) -> None:
+        """松手才落盘，别边拖边写设置文件。"""
+        try:
+            cfg = load_cfg()
+            cfg["flow_chat_input_height"] = int(self.chat_input.height())
+            save_cfg(cfg)
+        except Exception:
+            pass
+
     def _pick_option(self, text: str) -> None:
-        self.chat_input.setText(text)
+        self.chat_input.setPlainText(text)
         self.send_chat()
 
     def send_chat(self) -> None:
-        text = self.chat_input.text().strip()
+        text = self.chat_input.toPlainText().strip()
         if not text or self._design_worker is not None:
             return
         if self.planner is None:

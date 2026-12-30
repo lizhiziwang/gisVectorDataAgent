@@ -135,15 +135,54 @@ print("[3] @ 有歧义 → 弹澄清让用户选")
 # 「@小」同时匹配 小区 和 小区_合并 → 有歧义，要问用户
 win.on_send("对 @小 做缓冲区")
 pump()
-has_clarify = False
+
+
+def count_clarify() -> int:
+    n = 0
+    for w in win.chat.findChildren(object):
+        try:
+            t = w.toPlainText()
+        except Exception:
+            continue
+        if "指的是哪个图层" in t:
+            n += 1
+    return n
+
+
+check("弹了澄清问题", count_clarify() >= 1, True)
+
+print("[4] 点了选项 → 不能再问同一问（以前会死循环），并且按选的那层继续")
+before = count_clarify()
+seen.clear()
+win._on_clarify_picked("小区_合并")
+pump()
+check("没有又冒出一张问题卡", count_clarify(), before)
+check("待澄清清空了", win._pending_clarify, None)
+check("模型跑起来了", "text" in seen, True)
+check("当前图层换成选中的那层", seen.get("current"), "l2")
+check("发给模型的正文里没有 @", "@" not in str(seen.get("text") or "@"), True)
+
+print("[5] 同一问第二次还问得出 → 停下讲清楚，不再无限循环")
+win.on_send("对 @小 做缓冲区")
+pump()
+win._on_clarify_picked("小区")
+pump()
+# 再喂一个同名歧义问题：计数到第 3 次就不再画卡
+for _ in range(3):
+    win._show_clarify({"question": "「小」指的是哪个图层？",
+                       "options": ["小区", "小区_合并"]}, "对 @小 做缓冲区", {})
+pump()
+stuck = ""
 for w in win.chat.findChildren(object):
     try:
         t = w.toPlainText()
     except Exception:
         continue
-    if "指的是哪个图层" in t:
-        has_clarify = True
-check("弹了澄清问题", has_clarify, True)
+    if "还是回到同一问" in t:
+        stuck = t
+check("提示已经停下来", "同一问" in stuck, True)
+check("不再挂着待澄清", win._pending_clarify, None)
 
 print("\n结论:", "PASS" if not fails else f"FAIL {fails}")
 sys.exit(0 if not fails else 1)
+

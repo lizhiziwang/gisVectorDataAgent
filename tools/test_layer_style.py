@@ -197,9 +197,17 @@ win.refresh_layers()
 import native.app as A
 
 
+class _Sig:
+    """假信号：只要能被 .connect() 就行（测试里不真发）。"""
+
+    def connect(self, *_a, **_k):
+        pass
+
+
 class _FakeMenu:
     def __init__(self, *a, **k):
         self.items = []
+        self.aboutToHide = _Sig()
 
     def addAction(self, label, *_a, **_k):
         self.items.append(label)
@@ -209,6 +217,9 @@ class _FakeMenu:
         return _FakeMenu()
 
     def addSeparator(self):
+        pass
+
+    def deleteLater(self):
         pass
 
     def exec(self, *_a, **_k):
@@ -227,9 +238,13 @@ finally:
 check("右键菜单含「图层样式…」", "图层样式…" in captured.get("items", []), True)
 
 
-class _FakeStyleDlg:
+class _FakeStyleDlg(QDialog):
+    """假弹窗：真的 QDialog（open_layer_style 会拿它当 QTimer 的 parent）。"""
+
     def __init__(self, layer, parent=None):
+        super().__init__(parent)
         self.layer = layer
+        self.changed = _Sig()       # open_layer_style 会连它做实时预览
 
     def exec(self):
         return QDialog.Accepted

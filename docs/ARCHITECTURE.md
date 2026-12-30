@@ -7,6 +7,7 @@
 - 启动画面：`native/splash.py`；图标几何在 `native/branding.py`（窗口图标 / 任务栏 / 启动画面共用）
 - 渲染核心：`native/mapview.py`（2000+ 行，全项目最重的文件）
 - 规划与执行：`app/agent.py` → `app/engine.py`
+- 空间智能体平台：`app/agent_platform/` → `native/platform_page.py`（设计说明见 [SPATIAL-AGENT-PLATFORM.md](SPATIAL-AGENT-PLATFORM.md)）
 
 ---
 
@@ -26,6 +27,7 @@ gis-agent/
 │   ├── raster_clip_worker.py 栅格裁剪子进程（隔离 GDAL/GIL，主界面不冻结）
 │   ├── skills.py            Agent 技能卡解析 / 启停 / 规划提示词上下文
 │   ├── agent.py             两级规划器（规则 / 大模型）+ Agent 闭环 + 计划预检 + 算子签名表
+│   ├── agent_platform/      空间智能体平台：三种模式 / 分层技能 / 知识库 / 统一工具 / MCP / 安全（无 Qt）
 │   ├── tool_registry.py     算子契约单一事实源：参数 schema / 模板 / 分组 / 校验
 │   ├── tool_catalog.py      工具库分类清单（矢量/栅格 → 功能分组），左栏与设置页共用
 │   ├── tool_prefs.py        工具启用/停用运行时状态 + 用户自建分组（左栏、模型候选、执行前检查共用）
@@ -47,7 +49,8 @@ gis-agent/
 │   ├── mapview.py           自绘地图 + 矢量渲染管线（渲染集、渲染线程、缓存、拾取、选区）
 │   ├── vectorstream.py      大图层屏幕范围流式渲染（分块建路径，不缓存整层路径）
 │   ├── compare.py           地图对比容器（左右/上下分屏、卷帘、透明度、闪烁、视图同步）
-│   ├── agent_settings.py    Agent 设置窗口（模型 / 记忆 / 技能 / 工具库 / 逐步确认五个页签）
+│   ├── agent_settings.py    Agent 设置窗口（模型 / 记忆 / 技能 / 工具库 / 逐步确认 / 平台六个页签）
+│   ├── platform_page.py     平台管理页：概览 / 智能体 / 模型 / 知识库 / 工具与 MCP / 技能 / 远控 / 监控 / 安全
 │   ├── rasterview.py        独立栅格渲染管线（RasterViewPort / 线程 / 缓存 / 拉伸）
 │   ├── proj.py              两条管线共用的 Web Mercator 投影函数
 │   ├── chat.py              对话面板：对话/轨迹、任务胶囊、工具状态、模型选择器、统计、计划卡、步骤卡片

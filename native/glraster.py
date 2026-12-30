@@ -73,7 +73,8 @@ class GLTarget:
         try:
             if self.ctx is None:
                 fmt = QSurfaceFormat()
-                fmt.setSamples(0)      # 和 CPU 光栅对齐：不额外开 MSAA
+                # 离屏 surface 只负责让上下文 current，采样在绘图 FBO 中开启。
+                fmt.setSamples(0)
                 self.ctx = QOpenGLContext()
                 self.ctx.setFormat(fmt)
                 if not self.ctx.create():
@@ -94,10 +95,16 @@ class GLTarget:
             if self.fbo is None or self.fbo.width() != pw or self.fbo.height() != ph:
                 f = QOpenGLFramebufferObjectFormat()
                 f.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
-                self.fbo = QOpenGLFramebufferObject(pw, ph, f)
-                if not self.fbo.isValid():
-                    self.why = "FBO 建不出来（显存不足？）"
-                    self.fbo = None
+                # OpenGL 画笔的抗锯齿需要多采样目标。驱动可以降低实际采样数。
+                self.fbo = None
+                for samples in (4, 2):
+                    f.setSamples(samples)
+                    candidate = QOpenGLFramebufferObject(pw, ph, f)
+                    if candidate.isValid() and candidate.format().samples() >= 2:
+                        self.fbo = candidate
+                        break
+                if self.fbo is None:
+                    self.why = "无法创建多采样 OpenGL 帧缓冲"
                     return False
         except Exception as e:      # noqa: BLE001  驱动异常一律当不可用
             self.why = f"GL 初始化失败（{e}）"
@@ -135,7 +142,17 @@ class GLTarget:
                 p.setCompositionMode(QPainter.CompositionMode_Source)
                 p.fillRect(QRectF(0.0, 0.0, float(self.w), float(self.h)), Qt.transparent)
                 p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-                draw(p, self.snapshot)
+
+                def snapshot_while_painting():
+                    # 先提交 QPainter 批处理，再读取并解析 MSAA 中间帧。
+                    p.beginNativePainting()
+                    try:
+                        return self.snapshot()
+                    finally:
+                        self.fbo.bind()
+                        p.endNativePainting()
+
+                draw(p, snapshot_while_painting)
             finally:
                 p.end()
             img = self.snapshot()

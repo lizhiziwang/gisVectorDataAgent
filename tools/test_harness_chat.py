@@ -4,7 +4,7 @@
 · 对话 / 轨迹两个页签；
 · 后台任务胶囊、工具调用状态条；
 · 底栏模型选择器、轮数/步数/token 统计；
-· 右侧面板开关能隐藏/恢复左侧工作区。
+· 对话面板头的开关收起右侧面板；左栏开关在顶栏。
 
 用法：.venv/Scripts/python.exe tools/test_harness_chat.py
 """
@@ -31,13 +31,27 @@ def check(name, got, want=True):
 
 
 def main() -> int:
+    import native.app as app_mod
     from native.app import MainWindow
 
     app = QApplication.instance() or QApplication([])
-    win = MainWindow()
-    win.resize(1100, 800)
-    win.show()
-    app.processEvents()
+    # 断言要从「对话面板展开」开始，不能被上一次运行留在 settings.json 里的
+    # chat_panel_hidden 影响（收起/持久化有专门的 test_chat_panel_state.py）。
+    real_load = app_mod.load_cfg
+
+    def _boot_load():
+        cfg = dict(real_load())
+        cfg.pop("chat_panel_hidden", None)
+        return cfg
+
+    app_mod.load_cfg = _boot_load
+    try:
+        win = MainWindow()
+        win.resize(1100, 800)
+        win.show()
+        app.processEvents()
+    finally:
+        app_mod.load_cfg = real_load
     chat = win.chat
 
     print("[1] 对话 / 轨迹")
@@ -78,14 +92,25 @@ def main() -> int:
     for token in ("18 轮", "926 步", "197 tok/s", "388.0M tok", "99.6%", "52%"):
         check(f"统计包含 {token}", token in text, True)
 
-    print("[6] 右侧面板开关")
-    before = win.left_panel.isVisible()
+    print("[6] 头部面板开关：收起 / 展开右侧对话面板")
+    check("面板默认展开", win.chat_panel.isVisible(), True)
+    check("收起后才有窄条", win.chat_rail.isVisible(), False)
     chat.pane_btn.click()
     app.processEvents()
-    check("点击后切换左栏", win.left_panel.isVisible(), not before)
-    chat.pane_btn.click()
+    check("点按钮收起对话面板", win.chat_panel.isVisible(), False)
+    check("窄条出现", win.chat_rail.isVisible(), True)
+    check("左栏没被动", win.left_panel.isVisible(), True)
+    check("状态栏提示", "收起对话面板" in win.st_msg.text(), True)
+    win.chat_rail.click()
     app.processEvents()
-    check("再点恢复", win.left_panel.isVisible(), before)
+    check("点窄条恢复", win.chat_panel.isVisible(), True)
+    check("窄条又藏起来", win.chat_rail.isVisible(), False)
+    check("恢复后宽度没丢", win.chat_panel.width() > 300, True)
+
+    print("[7] 左栏显隐按钮已从界面上去掉")
+    check("没有 btn_left_panel", hasattr(win, "btn_left_panel"), False)
+    check("左栏常驻", win.left_panel.isVisible(), True)
+    check("也没有 toggle_left_panel 方法", hasattr(win, "toggle_left_panel"), False)
 
     win.tasks.shutdown(wait=False)
     win.close()

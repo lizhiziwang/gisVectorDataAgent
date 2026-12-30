@@ -127,6 +127,10 @@ def normalize(cfg: dict) -> dict:
         out["sidebar_split"] = clean
     else:
         out.pop("sidebar_split", None)
+    # 左栏「工具库 / 数据库」是否收起（收起后只剩页签那一行）
+    out["data_panel_collapsed"] = bool(out.get("data_panel_collapsed"))
+    # 右侧空间分析助手是否收起；首次启动默认收起
+    out["chat_panel_hidden"] = bool(out.get("chat_panel_hidden", True))
     disabled = out.get("skills_disabled")
     if not isinstance(disabled, list):
         disabled = []

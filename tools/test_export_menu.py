@@ -52,8 +52,8 @@ def main() -> int:
     m2 = QMenu()
     win._add_export_actions(m2, vec, vec.id)
     texts2 = [a.text() for a in m2.actions()]
-    check("矢量四种格式", texts2,
-          ["GeoJSON", "GeoPackage", "Shapefile (zip)", "CSV 属性表"])
+    check("矢量四种格式 + GDB", texts2,
+          ["GeoJSON", "GeoPackage", "Esri FileGDB (gdb)", "Shapefile (zip)", "CSV 属性表"])
 
     win.close()
     win.deleteLater()

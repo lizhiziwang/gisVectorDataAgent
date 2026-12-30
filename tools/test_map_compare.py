@@ -35,8 +35,24 @@ def pump(app, seconds=0.4):
 
 
 def main() -> int:
+    import native.app as app_mod
     from native.app import MainWindow
     from native.compare import MapCompareDialog, MODES
+
+    # 面板宽度会挤地图：本机设置里用户拖过的值（左栏 343、对话 543…）会让
+    # 1200 宽窗口下的地图只剩 200px，卷帘那几步就退化了。测试里固定成默认值。
+    _real_load = app_mod.load_cfg
+    _fixed = {"chat_panel_width": 420, "left_panel_width": 272}
+
+    def _fake_load():
+        cfg = dict(_real_load())
+        cfg.pop("chat_panel_width", None)
+        cfg.pop("left_panel_width", None)
+        cfg.update(_fixed)
+        return cfg
+
+    app_mod.load_cfg = _fake_load
+    app_mod.save_cfg = lambda cfg: None
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow()

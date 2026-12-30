@@ -29,6 +29,29 @@ class StepConfirmGate:
         return self.event.wait(timeout)
 
 
+class ChoiceGate:
+    """一次「多条里选一条」的线程同步点。
+
+    和 StepConfirmGate 同一套路：后台线程拿到 gate、把问题发给主线程，
+    主线程弹窗把选中的下标写回 `index` 再 set 事件；``index = None`` 表示取消。
+    地名查询（同名 81 条的「城关镇」）走这里。
+    """
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.index: int | None = None
+
+    def resolve(self, index=None) -> None:
+        try:
+            self.index = None if index is None else int(index)
+        except (TypeError, ValueError):
+            self.index = None
+        self.event.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self.event.wait(timeout)
+
+
 class StepConfirmDialog(QDialog):
     """展示当前步骤，允许用户补充/修改这一步的要求。"""
 

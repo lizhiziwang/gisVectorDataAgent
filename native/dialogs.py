@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
-                               QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -680,6 +683,10 @@ class ImportDataDialog(QDialog):
         btn_gdb.setObjectName("ghost")
         btn_gdb.clicked.connect(self.choose_gdb)
         pick.addWidget(btn_gdb)
+        online = QPushButton("在线地图…")
+        online.setObjectName("ghost")
+        online.clicked.connect(self.choose_online_map)
+        pick.addWidget(online)
         pick.addStretch(1)
         root.addLayout(pick)
 
@@ -699,7 +706,7 @@ class ImportDataDialog(QDialog):
         self.scroll.setWidget(host)
         root.addWidget(self.scroll, 1)
 
-        self.empty = QLabel("还没有选择数据。点「添加文件…」或「添加 FileGDB 文件夹…」。")
+        self.empty = QLabel("选择上方的数据源，然后勾选要导入的图层。")
         self.empty.setObjectName("muted")
         self.empty.setAlignment(Qt.AlignCenter)
         root.addWidget(self.empty)
@@ -741,6 +748,16 @@ class ImportDataDialog(QDialog):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择矢量/栅格文件", "", self._file_filter())
         if paths:
             self.add_paths(paths)
+
+    def choose_online_map(self) -> None:
+        dlg = OnlineMapDialog(self)
+        try:
+            if dlg.exec() == QDialog.Accepted:
+                cfg = dlg.config()
+                self._add_entry({"kind": "online", "name": cfg["name"], "online": cfg})
+                self._sync_empty()
+        finally:
+            dlg.deleteLater()
 
     def choose_gdb(self) -> None:
         d = QFileDialog.getExistingDirectory(
@@ -785,10 +802,11 @@ class ImportDataDialog(QDialog):
         self._sync_empty()
 
     def _add_entry(self, entry: dict) -> None:
-        key = (entry["path"], str(entry.get("layer") or ""))
-        if key in self._seen:
-            return
-        self._seen.add(key)
+        if entry["kind"] != "online":
+            key = (entry["path"], str(entry.get("layer") or ""))
+            if key in self._seen:
+                return
+            self._seen.add(key)
         self._entries.append(entry)
 
         frame = QFrame()
@@ -811,6 +829,8 @@ class ImportDataDialog(QDialog):
         detail = QLabel(
             f"{fmt_num(entry.get('features') or 0)} 个要素 · "
             f"{entry.get('geom') or '未知类型'} · {entry.get('crs') or '未定义坐标系'}")
+        if entry["kind"] == "online":
+            detail.setText("在线地图 · " + entry["online"]["method"].upper())
         detail.setObjectName("muted")
         info.addWidget(name)
         info.addWidget(detail)
@@ -982,6 +1002,610 @@ class GroupCombo(QComboBox):
         self._last = name
 
 
+class ChoiceDialog(QDialog):
+    """「查到多条，选一条」：地名重名时用。
+
+    列表里每一行是候选的完整归属（省 市 区县 + 代码），双击直接确定；
+    返回 `index()` 就是选中项在 options 里的下标，取消返回 None。
+    """
+
+    def __init__(self, question: str, options: list, parent=None,
+                 title: str = "选择一条"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 400)
+        self._options = [o if isinstance(o, dict) else {"text": str(o)}
+                         for o in (options or [])]
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 12)
+        root.setSpacing(8)
+
+        head = QLabel(str(question or "选一个："))
+        head.setObjectName("choiceHead")
+        head.setWordWrap(True)
+        root.addWidget(head)
+
+        tip = QLabel("点一行选中，双击直接确定。名字相同时，看前面的省/市/区县区分。")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+        self.list = QListWidget()
+        self.list.setObjectName("choiceList")
+        self.list.setAlternatingRowColors(False)
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setUniformItemSizes(True)
+        for opt in self._options:
+            text = str(opt.get("text") or "")
+            detail = str(opt.get("detail") or "")
+            item = QListWidgetItem(text + (f"    {detail}" if detail else ""))
+            item.setToolTip(text + (f"\n{detail}" if detail else ""))
+            self.list.addItem(item)
+        if self._options:
+            self.list.setCurrentRow(0)
+        self.list.itemDoubleClicked.connect(lambda _item: self._take(self.list.currentRow()))
+        root.addWidget(self.list, 1)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        skip = QPushButton("取消")
+        ok = QPushButton("就用这一条")
+        ok.setObjectName("primary")
+        skip.clicked.connect(self.reject)
+        ok.clicked.connect(lambda: self._take(self.list.currentRow()))
+        row.addStretch(1)
+        row.addWidget(skip)
+        row.addWidget(ok)
+        root.addLayout(row)
+
+        self._picked: int | None = None
+
+    def _take(self, row: int) -> None:
+        if 0 <= int(row) < len(self._options):
+            self._picked = int(row)
+            self.accept()
+
+    def index(self) -> int | None:
+        """选中的下标；没选就 None。"""
+        return self._picked
+
+    def selected(self) -> dict | None:
+        idx = self._picked
+        return self._options[idx] if idx is not None and 0 <= idx < len(self._options) else None
+
+
+#: 几何类型 → 中文。meta 里的 geomType 已经去掉了 Multi 前缀。
+_GEOM_CN = {"Point": "点", "LineString": "线", "Polygon": "面", "Raster": "栅格"}
+
+#: 字段类型 → 中文。pandas dtype 的字符串形式（object/int64/float64/…）
+_DTYPE_CN = (("int", "整数"), ("uint", "整数"), ("float", "小数"),
+             ("bool", "布尔"), ("datetime", "日期"), ("timedelta", "时长"),
+             ("categor", "分类"), ("str", "文本"), ("object", "文本"))
+
+
+def _dtype_cn(dtype) -> str:
+    s = str(dtype).lower()
+    for k, cn in _DTYPE_CN:
+        if s.startswith(k):
+            return cn
+    return str(dtype)
+
+
+def _fmt_time(ts) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except Exception:                            # noqa: BLE001
+        return "—"
+
+
+def _fmt_size(nbytes) -> str:
+    try:
+        n = float(nbytes)
+    except (TypeError, ValueError):
+        return "—"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+def _fmt_coord(v) -> str:
+    """坐标按量级选小数位：经纬度要 6 位，投影坐标（几十万米）不用。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    a = abs(f)
+    if a >= 100000:
+        return f"{f:,.2f}"
+    if a >= 1000:
+        return f"{f:,.3f}"
+    return f"{f:.6f}"
+
+
+#: URL 里的密钥参数（tk / token / key …）。属性面板不显示明文，也不能靠
+#: 「密钥：已配置」自欺欺人 —— 地址行本身得先打码。
+_TOKEN_RE = re.compile(r"(?i)\b(tk|token|access_token|api_?key|apikey|key)=([^&\s]+)")
+
+
+def _mask_secret(text: str) -> str:
+    try:
+        return _TOKEN_RE.sub(lambda m: f"{m.group(1)}=***", str(text))
+    except Exception:                            # noqa: BLE001
+        return str(text)
+
+
+class LayerPropertiesDialog(QDialog):
+    """图层属性面板（右键 →「属性…」）。
+
+    只读：上边是名称+一句话摘要，中间分「基本信息 / 范围 / 来源与样式」三块，
+    下面列出字段（名称、类型、非空、唯一值）。字段统计要把属性列读一遍，
+    所以放在后台线程里算，面板立刻能开；算完再填表。
+    """
+
+    def __init__(self, layer, parent=None, store=None):
+        super().__init__(parent)
+        self.layer = layer
+        self.store = store
+        self.setWindowTitle(f"图层属性 · {layer.name}")
+        self.setMinimumWidth(640)
+        self.resize(720, 660)
+        self._q: "queue.Queue" = queue.Queue()
+        self._timer: QTimer | None = None
+        self._field_rows: list[tuple] = []
+        self._meta = {}
+        try:
+            self._meta = layer.meta() or {}
+        except Exception:                        # noqa: BLE001
+            self._meta = {}
+        self._raster = self._meta.get("raster") if isinstance(self._meta.get("raster"), dict) else None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 12)
+        root.setSpacing(10)
+
+        # ---- 标题：名称一行、摘要一行，下面一条细线
+        title = QLabel(str(layer.name or "未命名图层"))
+        title.setStyleSheet("font-size:16px;font-weight:600;color:#1f1e1d;")
+        sub = QLabel(self._subtitle())
+        sub.setObjectName("muted")
+        sub.setWordWrap(True)
+        root.addWidget(title)
+        root.addWidget(sub)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setStyleSheet("color:#ece7da;background:#ece7da;max-height:1px;")
+        root.addWidget(line)
+
+        # ---- 正文：放滚动区里，字段多、来源长也不会把按钮顶出窗口
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        iv = QVBoxLayout(inner)
+        iv.setContentsMargins(0, 2, 8, 0)
+        iv.setSpacing(16)
+        iv.addWidget(self._section("基本信息", self._basic_rows()))
+        iv.addWidget(self._section("范围", self._range_rows()))
+        iv.addWidget(self._section("来源与样式", self._source_rows()))
+
+        # ---- 字段表
+        fields = [str(f) for f in (self._meta.get("fields") or [])]
+        self.fields_box = QWidget()
+        fl = QVBoxLayout(self.fields_box)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(6)
+        fhead = QLabel(f"字段（{len(fields)}）" if fields else "字段")
+        fhead.setStyleSheet("color:#8a8578;font-size:11px;font-weight:600;")
+        fl.addWidget(fhead)
+        self.fields_table = QTableWidget(0, 4)
+        self.fields_table.setHorizontalHeaderLabels(["字段", "类型", "非空", "唯一值"])
+        self.fields_table.verticalHeader().setVisible(False)
+        self.fields_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.fields_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.fields_table.setShowGrid(False)
+        self.fields_table.setAlternatingRowColors(False)
+        self.fields_table.horizontalHeader().setStretchLastSection(False)
+        self.fields_table.setMinimumHeight(120)
+        fl.addWidget(self.fields_table, 1)
+        self.fields_hint = QLabel("")
+        self.fields_hint.setObjectName("tiny")
+        fl.addWidget(self.fields_hint)
+        if not fields:
+            self.fields_box.setVisible(False)
+        iv.addWidget(self.fields_box, 1)
+        iv.addStretch(1)
+        scroll.setWidget(inner)
+        root.addWidget(scroll, 1)
+
+        # ---- 底栏：常驻，不随内容滚走
+        foot = QHBoxLayout()
+        self.copy_btn = QPushButton("复制全部")
+        self.copy_btn.setObjectName("chip")
+        self.copy_btn.clicked.connect(self._copy)
+        foot.addWidget(self.copy_btn)
+        self.copy_hint = QLabel("")
+        self.copy_hint.setObjectName("tiny")
+        foot.addWidget(self.copy_hint)
+        foot.addStretch(1)
+        close = QPushButton("关闭")
+        close.setObjectName("primary")
+        close.clicked.connect(self.reject)
+        foot.addWidget(close)
+        root.addLayout(foot)
+
+        if fields:
+            self._fill_field_names(fields)
+            QTimer.singleShot(0, self._start_stats)
+        else:
+            self.resize(720, 520)
+
+    # ------------------------------------------------------------------ 组装
+    def _online(self) -> dict:
+        """在线底图的配置（本地图层返回空 dict）。"""
+        on = self._meta.get("online")
+        if not isinstance(on, dict) or not on:
+            on = (self._raster or {}).get("online")
+        return dict(on) if isinstance(on, dict) else {}
+
+    def _subtitle(self) -> str:
+        m, r = self._meta, self._raster
+        if r is not None:
+            if self._online():
+                bits = ["在线底图"]
+                if r.get("bands"):
+                    bits.append(f"{r.get('bands')} 波段")
+                bits.append("按视野取瓦片，范围随缩放变化")
+                return " · ".join(bits[:2])
+            bits = ["栅格图层"]
+            w, h = int(r.get("width") or 0), int(r.get("height") or 0)
+            if w and h:
+                bits.append(f"{fmt_num(w)} × {fmt_num(h)} 像素")
+            if r.get("bands"):
+                bits.append(f"{r.get('bands')} 波段")
+            return " · ".join(bits)
+        geom = _GEOM_CN.get(str(m.get("geomType") or ""), str(m.get("geomType") or "未知"))
+        return " · ".join(["矢量图层", geom, f"{fmt_num(m.get('count') or 0)} 个要素"])
+
+    def _basic_rows(self) -> list[tuple[str, str]]:
+        m, r = self._meta, self._raster
+        on = self._online()
+        rows = [("名称", str(self.layer.name or "—")), ("图层 ID", str(self.layer.id or "—"))]
+        if r is not None:
+            rows.append(("类型", "在线底图" if on else "栅格图层"))
+            w, h = int(r.get("width") or 0), int(r.get("height") or 0)
+            if w and h:                          # 在线底图没有固定尺寸，别显示 0 × 0
+                rows.append(("尺寸", f"{fmt_num(w)} × {fmt_num(h)} 像素"))
+            if r.get("bands"):
+                rows.append(("波段", fmt_num(r.get("bands"))))
+            if r.get("dtype"):
+                rows.append(("数据类型", str(r.get("dtype"))))
+            if on:
+                try:
+                    from app.online_map import method_label
+                    rows.append(("服务", method_label(str(on.get("method") or ""))))
+                except Exception:                # noqa: BLE001
+                    if on.get("method"):
+                        rows.append(("服务", str(on.get("method")).upper()))
+                z0, z1 = on.get("min_zoom"), on.get("max_zoom")
+                if z0 is not None or z1 is not None:
+                    rows.append(("缩放级别", f"{z0 if z0 is not None else '—'} → "
+                                             f"{z1 if z1 is not None else '—'}"))
+            elif r.get("driver"):
+                rows.append(("驱动", str(r.get("driver"))))
+        else:
+            geom = _GEOM_CN.get(str(m.get("geomType") or ""), str(m.get("geomType") or "未知"))
+            rows += [
+                ("类型", "矢量图层"),
+                ("几何类型", geom),
+                ("要素数", f"{fmt_num(m.get('count') or 0)} 个"),
+            ]
+        crs = str(m.get("crs") or "未定义")
+        crs_name = str(m.get("crsName") or "")
+        rows.append(("坐标系", crs + (f" · {crs_name}" if crs_name and crs_name != crs else "")))
+        rows.append(("创建时间", _fmt_time(getattr(self.layer, "created_at", None))))
+        op = str(getattr(self.layer, "op", "") or "")
+        rows.append(("生成方式", self._op_label(op, online=bool(on))))
+        return rows
+
+    def _op_label(self, op: str, online: bool = False) -> str:
+        if online or op == "online":
+            return "在线底图（online）" if op else "在线底图"
+        if not op or op == "import":
+            return "导入数据"
+        try:
+            from app.tool_registry import TOOL_LABEL
+            return f"{TOOL_LABEL.get(op, op)}（{op}）"
+        except Exception:                        # noqa: BLE001
+            return op
+
+    def _wgs_range(self):
+        """图层的经纬度范围：内存图层按 CRS 把 bbox 角点转一下，不读全量数据。"""
+        b = [float(x) for x in (self._meta.get("bounds") or [])]
+        if len(b) != 4:
+            return None
+        wb = getattr(self.layer, "wgs_bounds", None)
+        if wb:
+            return tuple(float(v) for v in wb)
+        crs = str(self._meta.get("crs") or "")
+        try:
+            # meta 里的 crs 有时是 "Web Mercator (EPSG:3857)" 这种带说明的串，
+            # pyproj 认不出来，先把 EPSG 代码抠出来再试。
+            m = re.search(r"EPSG[:\s]*(\d{4,6})", crs, re.I)
+            if m:
+                code = int(m.group(1))
+                if code in (4326, 4490):
+                    return (b[0], b[1], b[2], b[3])
+                crs_arg = f"EPSG:{code}"
+            else:
+                crs_arg = crs
+            from pyproj import Transformer
+            t = Transformer.from_crs(crs_arg, "EPSG:4326", always_xy=True)
+            xs, ys = [], []
+            for x in (b[0], b[2]):
+                for y in (b[1], b[3]):
+                    lon, lat = t.transform(x, y)
+                    xs.append(float(lon))
+                    ys.append(float(lat))
+            if any(not (-180 <= v <= 180) for v in xs):
+                return None
+            return (min(xs), min(ys), max(xs), max(ys))
+        except Exception:                        # noqa: BLE001
+            return None
+
+    def _crs_unit(self) -> str:
+        """坐标系的长度单位（metre / degree / foot…）；认不出就空串。"""
+        crs_txt = str(self._meta.get("crs") or "")
+        m = re.search(r"EPSG[:\s]*(\d{4,6})", crs_txt, re.I)
+        try:
+            from pyproj import CRS
+            if m:
+                c = CRS.from_epsg(int(m.group(1)))
+            elif crs_txt:
+                c = CRS.from_user_input(crs_txt)
+            else:
+                return ""
+            if c.axis_info:
+                return str(c.axis_info[0].unit_name or "")
+        except Exception:                        # noqa: BLE001
+            pass
+        return ""
+
+    def _range_rows(self) -> list[tuple[str, str]]:
+        b = [float(x) for x in (self._meta.get("bounds") or [])]
+        rows: list[tuple[str, str]] = []
+        wb = self._wgs_range()
+        same = (len(b) == 4 and wb is not None
+                and max(abs(b[0] - wb[0]), abs(b[1] - wb[1]),
+                        abs(b[2] - wb[2]), abs(b[3] - wb[3])) < 1e-9)
+        if len(b) == 4 and any(abs(v) > 1e-12 for v in b):
+            rows.append(("原始范围",
+                         f"{_fmt_coord(b[0])}, {_fmt_coord(b[1])} → "
+                         f"{_fmt_coord(b[2])}, {_fmt_coord(b[3])}"))
+            if not same:
+                w_m, h_m = b[2] - b[0], b[3] - b[1]
+                unit = self._crs_unit().lower()
+                if unit in ("metre", "meter", "m") and w_m >= 10000:
+                    rows.append(("宽 × 高", f"{w_m / 1000:,.2f} km × {h_m / 1000:,.2f} km"))
+                else:
+                    rows.append(("宽 × 高",
+                                 f"{_fmt_coord(w_m)} × {_fmt_coord(h_m)}（原生单位）"))
+        if wb is not None:
+            lon0, lat0, lon1, lat1 = wb
+            if not same:
+                rows.append(("经纬度范围",
+                             f"{lon0:.6f}, {lat0:.6f} → {lon1:.6f}, {lat1:.6f}"))
+            rows.append(("经度跨度",
+                         f"{lon1 - lon0:.6f}°（约 {(lon1 - lon0) * 111.32:.2f} km）"))
+            rows.append(("纬度跨度", f"{lat1 - lat0:.6f}°（约 {(lat1 - lat0) * 110.57:.2f} km）"))
+        if not rows:
+            rows.append(("范围", "没有有效范围（空图层或未定义坐标系）"))
+        return rows
+
+    def _source_rows(self) -> list[tuple[str, str]]:
+        lay = self.layer
+        on = self._online()
+        rows: list[tuple[str, str]] = []
+        parent = str(getattr(lay, "parent", "") or "")
+        if parent:
+            name = parent
+            if self.store is not None:
+                p = self.store.get(parent)
+                if p is not None:
+                    name = f"「{p.name}」"
+            rows.append(("派生自", name))
+        if on and on.get("url"):
+            rows.append(("地址", _mask_secret(on.get("url"))))
+            if on.get("token") or on.get("token_key"):
+                rows.append(("密钥", "已打码（地址里的 token 换成 ***）"))
+            if on.get("subdomains"):
+                subs = on.get("subdomains")
+                rows.append(("子域", "、".join(subs) if isinstance(subs, (list, tuple))
+                             else str(subs)))
+        src = str(getattr(lay, "source", "") or "")
+        if src and src != on.get("url"):
+            rows.append(("来源", _mask_secret(src)))
+        db = getattr(lay, "db_spec", None)
+        if db:
+            rows.append(("数据库表", f"{db.get('schema') or ''}.{db.get('table') or ''}"
+                                    f"（{db.get('geom_column') or 'geom'}，SRID {db.get('srid') or '—'}）"))
+        path = getattr(lay, "source_path", None) or getattr(lay, "cache_path", None)
+        if path:
+            try:
+                size = Path(str(path)).stat().st_size
+                rows.append(("文件", f"{path}（{_fmt_size(size)}）"))
+            except Exception:                    # noqa: BLE001
+                rows.append(("文件", str(path)))
+        gdf = getattr(lay, "_gdf", None)
+        if gdf is not None:
+            try:
+                rows.append(("内存占用", _fmt_size(int(gdf.memory_usage(deep=True).sum()))))
+            except Exception:                    # noqa: BLE001
+                pass
+        st = getattr(lay, "style", None)
+        if isinstance(st, dict) and st:
+            rows.append(("样式", self._style_text(st)))
+        if not rows:
+            rows.append(("来源", "没有记录（空图层）"))
+        return rows
+
+    def _style_text(self, st: dict) -> str:
+        if self._raster is not None:
+            bits = []
+            for k, label in (("colormap", "色带"), ("stretch", "拉伸"), ("resampling", "重采样")):
+                if st.get(k):
+                    bits.append(f"{label} {st[k]}")
+            return " · ".join(bits) or "默认"
+        bits = []
+        color = st.get("fill_color") or st.get("point_color") or st.get("stroke_color")
+        if color:
+            bits.append(f"主色 {color}")
+        if st.get("stroke_width") is not None:
+            bits.append(f"线宽 {st['stroke_width']}px")
+        if st.get("point_size") is not None:
+            bits.append(f"点大小 {st['point_size']}px")
+        if st.get("label_field"):
+            bits.append(f"标注字段 {st['label_field']}")
+        return " · ".join(bits) or "默认"
+
+    def _section(self, title: str, rows: list[tuple[str, str]]) -> QWidget:
+        """一节内容：浅灰小标题 + 两列（键灰、值可选中可换行）。"""
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        head = QLabel(title)
+        head.setStyleSheet("color:#8a8578;font-size:11px;font-weight:600;")
+        v.addWidget(head)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(5)
+        grid.setColumnMinimumWidth(0, 84)
+        grid.setColumnStretch(1, 1)
+        for i, (key, val) in enumerate(rows):
+            k = QLabel(key)
+            k.setObjectName("muted")
+            k.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            v2 = QLabel(str(val))
+            v2.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            v2.setWordWrap(True)
+            text = str(val)
+            if len(text) > 60:                    # 长 URL / 路径：悬停看全文
+                v2.setToolTip(text)
+            grid.addWidget(k, i, 0)
+            grid.addWidget(v2, i, 1)
+        v.addLayout(grid)
+        return box
+
+    # ------------------------------------------------------------------ 字段
+    def _fill_field_names(self, fields: list[str]) -> None:
+        self.fields_table.setRowCount(len(fields))
+        for i, name in enumerate(fields):
+            it = QTableWidgetItem(name)
+            it.setToolTip(name)
+            self.fields_table.setItem(i, 0, it)
+            for c in (1, 2, 3):
+                self.fields_table.setItem(i, c, QTableWidgetItem("—"))
+        self.fields_table.resizeColumnsToContents()
+        self.fields_table.horizontalHeader().setStretchLastSection(True)
+        self._fit_table_height()
+
+    def _fit_table_height(self) -> None:
+        """字段表按行数收高度：三五个字段时不要留一大块空白。"""
+        t = self.fields_table
+        try:
+            t.resizeRowsToContents()
+            rows = sum(t.rowHeight(i) for i in range(t.rowCount()))
+            head = t.horizontalHeader().height()
+            t.setFixedHeight(min(max(head + rows + 6, 90), 340))
+        except Exception:                        # noqa: BLE001
+            pass
+
+    def _start_stats(self) -> None:
+        """后台把属性列读一遍，统计每列的类型/非空/唯一值。"""
+        self.fields_hint.setText("正在统计字段…")
+
+        def work():
+            try:
+                df = self.layer.attrs_frame()
+            except Exception as e:               # noqa: BLE001
+                self._q.put(("error", f"读不到属性：{e}"))
+                return
+            rows = []
+            for col in list(df.columns)[:200]:
+                s = df[col]
+                try:
+                    nun = int(s.nunique(dropna=True))
+                except Exception:                # noqa: BLE001
+                    nun = None
+                rows.append((str(col), _dtype_cn(s.dtype), int(s.notna().sum()), nun))
+            self._q.put(("rows", rows))
+
+        threading.Thread(target=work, daemon=True).start()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._drain)
+        self._timer.start(120)
+
+    def _drain(self) -> None:
+        try:
+            kind, payload = self._q.get_nowait()
+        except queue.Empty:
+            return
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        if kind != "rows":
+            self.fields_hint.setText(str(payload))
+            return
+        self._field_rows = list(payload or [])
+        t = self.fields_table
+        by_name = {str(name): i for i, name in enumerate(
+            [t.item(i, 0).text() if t.item(i, 0) else "" for i in range(t.rowCount())])}
+        for name, dtype_cn, nn, nun in self._field_rows:
+            row = by_name.get(name)
+            if row is None:
+                row = t.rowCount()
+                t.insertRow(row)
+                t.setItem(row, 0, QTableWidgetItem(name))
+            t.setItem(row, 1, QTableWidgetItem(dtype_cn))
+            t.setItem(row, 2, QTableWidgetItem(fmt_num(nn)))
+            t.setItem(row, 3, QTableWidgetItem(fmt_num(nun) if nun is not None else "—"))
+        t.resizeColumnsToContents()
+        t.horizontalHeader().setStretchLastSection(True)
+        self.fields_hint.setText(f"{len(self._field_rows)} 个字段 · 唯一值按整列去重统计")
+
+    # ------------------------------------------------------------------ 输出
+    def summary_text(self) -> str:
+        """把面板内容拼成纯文本（复制用，也方便测试）。"""
+        lines = [f"图层属性 · {self.layer.name}", ""]
+        for title, rows in (("基本信息", self._basic_rows()),
+                            ("范围", self._range_rows()),
+                            ("来源与样式", self._source_rows())):
+            lines.append(f"[{title}]")
+            lines += [f"{k}：{v}" for k, v in rows]
+            lines.append("")
+        if self._field_rows:
+            lines.append("[字段]")
+            lines.append("字段 / 类型 / 非空 / 唯一值")
+            for name, dtype_cn, nn, nun in self._field_rows:
+                lines.append(f"{name} / {dtype_cn} / {fmt_num(nn)} / "
+                             f"{fmt_num(nun) if nun is not None else '—'}")
+        return "\n".join(lines).strip()
+
+    def _copy(self) -> None:
+        try:
+            QApplication.clipboard().setText(self.summary_text())
+            self.copy_hint.setText("已复制到剪贴板")
+            QTimer.singleShot(1600, lambda: self.copy_hint.setText(""))
+        except Exception:                        # noqa: BLE001
+            self.copy_hint.setText("复制失败")
+
+
 class NewToolDialog(QDialog):
     """「＋ 新建工具」的第一步：描述算法 + 选一个分组。
 
@@ -1052,7 +1676,7 @@ class OperatorDialog(QDialog):
         self.editing = bool(editing)
         title = self.spec.get("title") or self.spec.get("name") or "新工具"
         self.setWindowTitle(f"编辑工具 · {title}" if self.editing
-                            else f"新工具预览 · {title}")
+                            else f"是否保存新工具？ · {title}")
         self.resize(720, 620)
 
         root = QVBoxLayout(self)
@@ -1101,6 +1725,11 @@ class OperatorDialog(QDialog):
             pl.setWordWrap(True)
             pl.setObjectName("tiny")
             root.addWidget(pl)
+        if self.spec.get("inplace"):
+            ip = QLabel("这个工具会覆盖写入目标图层，不新建图层。")
+            ip.setWordWrap(True)
+            ip.setStyleSheet("color:#b35c1e;font-size:11px;")
+            root.addWidget(ip)
 
         trial = self.spec.get("_trial")
         if trial:
@@ -1140,8 +1769,8 @@ class OperatorDialog(QDialog):
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.button(QDialogButtonBox.Ok).setText(
-            "保存修改" if self.editing else "保存并加入工具库")
-        btns.button(QDialogButtonBox.Cancel).setText("取消")
+            "保存修改" if self.editing else "保存这个工具")
+        btns.button(QDialogButtonBox.Cancel).setText("不保存")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         root.addWidget(btns)

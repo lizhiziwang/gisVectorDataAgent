@@ -21,7 +21,7 @@ from typing import Any, Callable
 import numpy as np
 import shapely
 from shapely import make_valid
-from shapely.geometry import box
+from shapely.geometry import Polygon, Point, box
 
 from ._lazy import lazy_module
 pd = lazy_module("pandas")
@@ -83,11 +83,14 @@ class Layer:
                  created_at: float | None = None, _gdf=None, cache_path: str | None = None,
                  source_path: str | None = None, source_layer: str | None = None,
                  _provider=None, style: dict | None = None,
-                 db_spec: dict | None = None):
+                 db_spec: dict | None = None, geom_hint: str = ""):
         self.id = id
         self.name = name
         self._gdf = _gdf if _gdf is not None else gdf
         self.color = color
+        #: 空图层没有要素，`geom_type` 推不出面/线/点；创建时记下目标类型，
+        #: 让「新建空面图层」在图层树和图例里仍然显示为面。
+        self.geom_hint = str(geom_hint or "").replace("Multi", "")
         #: 渲染样式（见 `app.layer_style`）：空 dict = 全用默认值，
         #: 所以老会话/老图层恢复出来和改造前完全一致。
         self.style: dict = dict(style or {})
@@ -200,9 +203,9 @@ class Layer:
         if p is not None and self._gdf is None:
             return str(p.geom_type or "Unknown").replace("Multi", "")
         if len(self.gdf) == 0:
-            return "Empty"
+            return self.geom_hint or "Empty"
         types = {str(t).replace("Multi", "") for t in self.gdf.geom_type.dropna().unique()}
-        return "/".join(sorted(types)) or "Empty"
+        return "/".join(sorted(types)) or (self.geom_hint or "Empty")
 
     @property
     def wgs_bounds(self) -> tuple[float, float, float, float] | None:
@@ -273,6 +276,12 @@ class Store:
         #: 地图高亮：图层 id → (要素序号列表, 颜色)
         #: 只存序号不存几何 —— 渲染时按序号去图层里取。
         self.highlights: dict[str, tuple[list[int], str]] = {}
+        #: 地名定位的临时标记（不是图层）：{lng, lat, name, label, ...}
+        self.locate: dict | None = None
+        self.locate_seq = 0
+        #: 就地修改账本：算子把结果写回原图层时在这里留一条旧数据，
+        #: 界面取走后推一条撤销记录（`_inplace()` 写入，`take_edit_log()` 取走）。
+        self.edit_log: list[dict] = []
         env_dir = os.environ.get("GIS_AGENT_CACHE_DIR")
         self.cache_dir = Path(cache_dir or env_dir or (ROOT / "data" / "cache"))
         self.memory_budget_mb = float(memory_budget_mb if memory_budget_mb is not None
@@ -441,6 +450,22 @@ class Store:
         """取某图层的高亮：(要素序号列表, 颜色)。没有就是空。"""
         return self.highlights.get(layer_id, ([], "#d97757"))
 
+    # ---- 地名定位：一个临时标记，不是图层，不进图层面板
+    def set_locate(self, info: dict | None) -> None:
+        """记下「定位到哪儿」：{lng, lat, name, label, adcode, level, span}。
+
+        定位只改视图和标记，不产生图层 —— 图层面板里不会多出一条
+        「地名_某某」。`seq` 每次 +1，界面靠它判断「这次运行有新定位」，
+        免得每轮都强制把视图挪走。
+        """
+        self.locate = dict(info) if info else None
+        self.locate_seq = int(getattr(self, "locate_seq", 0)) + (1 if info else 0)
+
+    def clear_locate(self) -> None:
+        """去掉定位标记。"""
+        self.locate = None
+        self.locate_seq = int(getattr(self, "locate_seq", 0)) + 1
+
     def _memory_mb(self, deep: bool = True) -> float:
         total = 0
         for lay in self.layers.values():
@@ -572,6 +597,12 @@ class Store:
                 "budget_mb": self.memory_budget_mb,
                 "spilled": sum(1 for l in vec if l._gdf is None)}
 
+    def take_edit_log(self) -> list[dict]:
+        """取走就地修改记录（界面拿去推撤销），取完清空。"""
+        out = self.edit_log
+        self.edit_log = []
+        return out
+
     def get(self, ref: str | None) -> Layer | None:
         if not ref:
             if len(self.layers) == 1:
@@ -594,6 +625,25 @@ class Store:
             names = "、".join(l.name for l in self.layers.values()) or "（空）"
             raise ValueError(f"找不到图层「{ref}」，当前可用图层：{names}")
         return lay
+
+
+def _inplace(store: Store, lay: Layer, out: gpd.GeoDataFrame,
+             msg: str, warns=None, data: dict | None = None) -> Result:
+    """把算子结果**就地写回原图层**，不新建图层（可撤销）。
+
+    原始数据依然只读：改的是内存里这份工作副本，`Layer.gdf` 的 setter 顺手
+    清掉 `source_path` / `cache_path`，磁盘上的源文件一个字节都不动；要恢复
+    有撤销栈（旧数据先记进 `store.edit_log`）。
+
+    这就是「修好了 / 加了个字段 / 换了坐标系」和「派生出一个新数据集」的区别：
+    前者要素还是那批要素，没必要在图层面板里再复制一份 `_修复` `_计算`。
+    """
+    old = lay.gdf
+    lay.gdf = out
+    store.edit_log.append({"id": lay.id, "name": lay.name, "old": old, "new": out})
+    if len(store.edit_log) > 20:
+        store.edit_log.pop(0)
+    return Result(True, msg, lay, list(warns or []), dict(data or {}))
 
 
 # --------------------------------------------------------------------------- 工具函数
@@ -806,6 +856,284 @@ def op_highlight(store: Store, layer, expression=None, color="#d97757") -> Resul
                    "expression": expr, "color": color})
 
 
+_SHAPE_ALIASES = {
+    "square": "square", "正方形": "square", "方形": "square", "方块": "square",
+    "triangle": "triangle", "三角形": "triangle", "三角": "triangle",
+    "rectangle": "rectangle", "长方形": "rectangle", "矩形": "rectangle",
+    "circle": "circle", "圆形": "circle", "圆": "circle",
+    "polygon": "polygon", "多边形": "polygon",
+}
+
+_SHAPE_CN = {
+    "square": "正方形", "triangle": "三角形", "rectangle": "长方形",
+    "circle": "圆形", "polygon": "多边形",
+}
+
+
+def op_draw_shape(store: Store, layer, shape="square", size=1000, unit="m",
+                  height=None, sides=6, center_x=None, center_y=None,
+                  name=None) -> Result:
+    """在指定图层坐标系里绘制一个规则几何要素。
+
+    支持正方形、三角形、长方形、圆形和正多边形。自然语言里的
+    「画个三角形 / 加一个矩形 / 放个圆形」都走这里，而不是再建空图层。
+    """
+    lay = store.resolve(layer)
+    crs = lay.gdf.crs
+    if crs is None:
+        raise ValueError("图层没有坐标系，无法确定图形的位置和尺寸。")
+    shape_key = _SHAPE_ALIASES.get(str(shape or "square").strip().lower())
+    if shape_key is None:
+        raise ValueError("shape 只能是 square / triangle / rectangle / circle / polygon")
+    cn = _SHAPE_CN[shape_key]
+    geo = bool(getattr(crs, "is_geographic", False))
+    unit_key = str(unit or ("°" if geo else "m")).strip().lower()
+    val = _num(size)
+    if val is None:
+        val = 0.01 if geo else 1000.0
+    if unit_key in ("km", "千米", "公里"):
+        size_val = val * 1000.0
+    elif unit_key in ("m", "米"):
+        size_val = val
+    elif unit_key in ("°", "度", "degree", "degrees"):
+        size_val = val
+    else:
+        raise ValueError(f"不支持的长度单位：{unit}")
+    if size_val <= 0:
+        raise ValueError("图形尺寸必须大于 0。")
+    # 地理坐标系里用户说「1000 米」时，换算成约 0.009 度；不追求大地测量精度。
+    if geo and unit_key in ("km", "千米", "公里", "m", "米"):
+        size_val = size_val / 111_320.0
+
+    height_val = _num(height)
+    if height_val is not None:
+        if unit_key in ("km", "千米", "公里"):
+            height_val *= 1000.0
+        if geo and unit_key in ("km", "千米", "公里", "m", "米"):
+            height_val /= 111_320.0
+    if height_val is not None and height_val <= 0:
+        raise ValueError("高度必须大于 0。")
+
+    cx, cy = _num(center_x), _num(center_y)
+    if cx is None or cy is None:
+        if len(lay.gdf):
+            b = lay.gdf.total_bounds
+            cx = (float(b[0]) + float(b[2])) / 2 if cx is None else cx
+            cy = (float(b[1]) + float(b[3])) / 2 if cy is None else cy
+        elif geo:
+            # 空图层没有范围：默认落在中国大陆中心附近，避免 0,0 漂到几内亚湾。
+            cx = 116.4 if cx is None else cx
+            cy = 39.9 if cy is None else cy
+        else:
+            # CGCS2000 3 度带常见东坐标/北坐标；至少不要落在 (0,0)。
+            cx = 500_000.0 if cx is None else cx
+            cy = 3_300_000.0 if cy is None else cy
+
+    half = size_val / 2.0
+    if shape_key == "square":
+        geom = box(cx - half, cy - half, cx + half, cy + half)
+    elif shape_key == "rectangle":
+        h = height_val if height_val is not None else size_val / 2.0
+        geom = box(cx - half, cy - h / 2.0, cx + half, cy + h / 2.0)
+    elif shape_key == "triangle":
+        h = size_val * math.sqrt(3) / 2.0
+        geom = Polygon([(cx, cy + 2 * h / 3.0),
+                        (cx - half, cy - h / 3.0),
+                        (cx + half, cy - h / 3.0)])
+    elif shape_key == "circle":
+        geom = Point(cx, cy).buffer(half, quad_segs=64)
+    else:
+        try:
+            n = max(3, min(64, int(sides or 6)))
+        except (TypeError, ValueError):
+            n = 6
+        pts = [(cx + half * math.cos(2 * math.pi * i / n),
+                cy + half * math.sin(2 * math.pi * i / n)) for i in range(n)]
+        geom = Polygon(pts)
+
+    gdf = gpd.GeoDataFrame({"name": [cn]}, geometry=[geom], crs=crs)
+    # 「在这个图层内绘制」是编辑该图层本身：把要素追加到源图层，而不是
+    # 另建一个「新建图层_三角形」让用户误以为又新建了一层。
+    if len(lay.gdf):
+        merged = gpd.GeoDataFrame(pd.concat([lay.gdf, gdf], ignore_index=True),
+                                  geometry="geometry", crs=crs)
+    else:
+        merged = gdf
+    lay.gdf = merged
+    lay._meta = None
+    count = len(merged)
+    unit_cn = ("公里" if unit_key in ("km", "千米", "公里") else
+               "米" if unit_key in ("m", "米") else "度")
+    size_text = f"边长约 {val:g} {unit_cn}"
+    if shape_key == "circle":
+        size_text = f"直径约 {val:g} {unit_cn}"
+    elif shape_key == "rectangle" and height_val is not None:
+        size_text = f"宽约 {val:g} {unit_cn}、高约 {height_val:g} {unit_cn}"
+    return Result(
+        True,
+        f"已在图层「{lay.name}」的坐标系（{crs.name}）内新增 1 个{cn}要素："
+        f"{size_text}，中心 ({cx:.6g}, {cy:.6g})；图层现有 {count} 个要素。",
+        lay, [],
+        {"layer_id": lay.id, "parent": lay.id, "count": count,
+         "shape": shape_key, "center": [cx, cy],
+         "size": val, "unit": unit_cn})
+
+
+def op_draw_square(store: Store, layer, size=1000, unit="m",
+                   center_x=None, center_y=None, name=None) -> Result:
+    """兼容旧调用：画正方形等价于 draw_shape(shape=\"square\")。"""
+    return op_draw_shape(store, layer, shape="square", size=size, unit=unit,
+                         center_x=center_x, center_y=center_y, name=name)
+
+
+def op_rename_layer(store: Store, layer, name) -> Result:
+    """重命名已有图层，保留 id、要素、坐标系和父级关系。"""
+    lay = store.resolve(layer)
+    new_name = str(name or "").strip()
+    if not new_name:
+        raise ValueError("新图层名不能为空。")
+    if new_name == lay.name:
+        return Result(True, f"图层已经叫「{new_name}」，无需重命名。", lay, [],
+                      {"layer_id": lay.id, "old_name": lay.name,
+                       "new_name": new_name})
+    for other in store.layers.values():
+        if other.id != lay.id and other.name == new_name:
+            raise ValueError(f"已有同名图层「{new_name}」，请换一个名字。")
+    old_name = lay.name
+    lay.name = new_name
+    lay._meta = None
+    return Result(True, f"已将图层「{old_name}」重命名为「{new_name}」。", lay, [],
+                  {"layer_id": lay.id, "old_name": old_name,
+                   "new_name": new_name})
+
+
+def op_place_lookup(store: Store, name=None, level=None, adcode=None,
+                    datum="wgs84", span=None) -> Result:
+    """地名定位：按地名查到位置，把地图挪过去并插一个临时标记。
+
+    **不产出图层** —— 定位只是「看一眼它在哪儿」，图层面板里不该多出一条。
+    标记挂在 `store.locate` 上，由界面画在地图最上层；下一次定位会替换它。
+
+    同名地名很常见（「城关镇」在库里 81 条），所以候选多于一条时不猜：
+    交给界面弹窗让用户点一个；没有界面（测试 / 计划里跑）就把候选和
+    adcode 写进错误信息，让调用方指定。
+
+    库里是**高德 GCJ-02 坐标**，默认换算成 WGS84 再定位。
+    """
+    from . import place_lookup
+
+    place = place_lookup.clean_name(name)
+    if not place:
+        return Result(False, "要给一个地名，例如：新安县 / 洛阳市 / 城关镇。")
+    if not place_lookup.available():
+        return Result(False, place_lookup.missing_note())
+    try:
+        cands = place_lookup.search(place, level=level, adcode=adcode)
+    except FileNotFoundError as e:
+        return Result(False, str(e))
+    except Exception as e:                      # noqa: BLE001
+        return Result(False, f"查地名库失败：{e}")
+
+    scope = f"（限定 {place_lookup.LEVEL_CN.get(str(level).lower(), level)}）" \
+        if level else ""
+    code_note = f"（代码前缀 {adcode}）" if adcode else ""
+    if not cands:
+        hint = ("库里没有这个地名。试试去掉「省/市/县/区」后缀、换个写法，"
+                "或者直接给行政区划代码（adcode）。")
+        return Result(False, f"没查到「{place}{scope}{code_note}」。{hint}")
+
+    picked: place_lookup.Candidate
+    if len(cands) == 1:
+        picked = cands[0]
+    else:
+        shown = cands[:place_lookup.MAX_OPTIONS]
+        options = [{"text": c.label(), "detail": f"{c.lng:.6f}, {c.lat:.6f}"}
+                   for c in shown]
+        question = (f"「{place}」在库里查到 {len(cands)} 条，是哪一条？")
+        idx = place_lookup.ask_choice(question, options)
+        if idx is None:
+            listing = place_lookup.describe(shown[:8])
+            more = (f"\n……共 {len(cands)} 条，只列前 8 条。" if len(cands) > 8 else "")
+            return Result(
+                False,
+                f"「{place}」有 {len(cands)} 条同名记录，需要指定用哪一条"
+                f"（加 `adcode` 参数，或加 `level` 限定层级）：\n{listing}{more}")
+        picked = shown[idx]
+
+    raw_lng, raw_lat = float(picked.lng), float(picked.lat)
+    warns: list[str] = []
+    key = str(datum or "wgs84").strip().lower()
+    if key in ("gcj02", "gcj", "amap", "高德", "火星"):
+        lng, lat = raw_lng, raw_lat
+        crs_note = "坐标用高德 GCJ-02 原始值（与高德/腾讯底图对齐）"
+    else:
+        lng, lat = place_lookup.gcj02_to_wgs84(raw_lng, raw_lat)
+        shift = place_lookup.offset_meters((raw_lng, raw_lat), (lng, lat))
+        crs_note = f"已从高德 GCJ-02 换算到 WGS84（偏移约 {shift:.0f} 米）"
+        if shift >= 1:
+            warns.append(f"库里的原始坐标是 GCJ-02，定位前修正了 {shift:.0f} 米；"
+                         "要和 高德/腾讯 底图严丝合缝，把 datum 设成 gcj02。")
+    try:
+        view_span = float(span) if span else None
+    except (TypeError, ValueError):
+        view_span = None
+
+    label = picked.label()
+    store.set_locate({"lng": round(lng, 7), "lat": round(lat, 7),
+                      "name": picked.name, "label": label,
+                      "hierarchy": picked.hierarchy(),
+                      "adcode": picked.adcode, "level": picked.level,
+                      "level_cn": picked.level_cn, "datum": key,
+                      "span": view_span})
+    msg = (f"已定位到 {picked.hierarchy()}「{picked.name}」"
+           f"（{picked.adcode} · {picked.level_cn}）：{lng:.6f}, {lat:.6f}，"
+           f"{crs_note}。地图已移到该点并打了临时标记，没有新增图层。")
+    if picked.level == "street":
+        msg += "（街道级坐标是驻地位置，不是辖区中心。）"
+    return Result(True, msg, None, warns, {
+        "adcode": picked.adcode, "level": picked.level,
+        "lng": round(lng, 6), "lat": round(lat, 6), "matches": len(cands),
+        "datum": key, "label": label,
+    })
+
+
+def op_create_layer(store: Store, name="新建图层", geom="polygon", epsg=4326,
+                    fields=None) -> Result:
+    """新建一个没有要素的矢量图层（先搭骨架，再录入/编辑）。
+
+    这是用户说「生成一个空面图层」「不需要要素，空图层即可」时真正执行的
+    动作；不需要源图层，因此不会被「先给数据源」反复追问。
+    """
+    key = str(geom or "polygon").strip().lower()
+    mapping = {
+        "point": ("Point", "点"), "点": ("Point", "点"),
+        "line": ("LineString", "线"), "linestring": ("LineString", "线"),
+        "线": ("LineString", "线"), "polyline": ("LineString", "线"),
+        "polygon": ("Polygon", "面"), "poly": ("Polygon", "面"),
+        "面": ("Polygon", "面"),
+    }
+    if key not in mapping:
+        raise ValueError("geom 只能是 point / line / polygon（点 / 线 / 面）")
+    geom_type, cn = mapping[key]
+    try:
+        code = int(epsg or 4326)
+    except (TypeError, ValueError):
+        raise ValueError(f"EPSG 编号必须是整数，收到 {epsg!r}")
+    field_names = [str(f).strip() for f in (fields or []) if str(f).strip()]
+    data = {f: pd.Series(dtype="object") for f in field_names}
+    empty_geom = gpd.GeoSeries([], dtype="geometry", crs=f"EPSG:{code}")
+    gdf = gpd.GeoDataFrame(data, geometry=empty_geom)
+    layer_name = str(name or "新建图层").strip() or "新建图层"
+    lay = store.add(gdf, layer_name, source="新建空图层", op="create_layer",
+                    geom_hint=geom_type)
+    return Result(
+        True,
+        f"已新建空{cn}图层「{lay.name}」（{geom_type}，EPSG:{code}，0 个要素）。"
+        "现在可以录入要素或继续对它做空间分析。",
+        lay, [],
+        {"layer_id": lay.id, "geom": geom_type, "epsg": code, "count": 0})
+
+
 def _buffer(store: Store, layer, distance=500, unit="m", quad_segs=16, dissolve=False, name=None) -> Result:
     lay = store.resolve(layer)
     g, w0 = _ensure_crs(lay.gdf)
@@ -921,15 +1249,20 @@ def _dissolve(store: Store, layer, by=None, agg=None, name=None) -> Result:
 def _reproject(store: Store, layer, epsg, name=None) -> Result:
     lay = store.resolve(layer)
     g, _ = _ensure_crs(lay.gdf)
+    from_crs = lay.meta().get("crs", "?")
     code = str(epsg).upper().replace("EPSG:", "").strip()
     try:
         crs = f"EPSG:{int(code)}"
         out = g.to_crs(crs)
     except Exception as e:
         raise ValueError(f"无法转换到 EPSG:{code}：{e}")
-    nl = store.add(out, name or f"{lay.name}_{crs}", source=lay.id, op="reproject")
-    return Result(True, f"「{lay.name}」由 {lay.meta()['crs']} 转换到 {crs}。", nl, [],
-                  {"from": lay.meta()["crs"], "to": crs})
+    data = {"from": from_crs, "to": crs}
+    if name:      # 明确要「另存一份」时才多建图层
+        nl = store.add(out, name, source=lay.id, op="reproject")
+        return Result(True, f"「{lay.name}」由 {from_crs} 转换到 {crs}，另存为「{nl.name}」。",
+                      nl, [], data)
+    return _inplace(store, lay, out,
+                    f"「{lay.name}」已就地由 {from_crs} 转换到 {crs}。", [], data)
 
 
 def _simplify(store: Store, layer, tolerance=10, unit="m", name=None) -> Result:
@@ -943,12 +1276,15 @@ def _simplify(store: Store, layer, tolerance=10, unit="m", name=None) -> Result:
     simp = p.copy()
     simp[simp.geometry.name] = p.geometry.simplify(tol, preserve_topology=True)
     out = simp.to_crs(g.crs)
-    nl = store.add(out, name or f"{lay.name}_简化", source=lay.id, op="simplify")
     n_in, n_out = _node_count(g), _node_count(out)
     red = max(0.0, 1 - n_out / max(n_in, 1))
-    return Result(True, f"按 {_fmt(tol,' m')} 容差简化「{lay.name}」，节点 {n_in} → {n_out}（减少 {red*100:.1f}%）。",
-                  nl, w + wm[:1],
-                  {"tolerance_m": tol, "node_reduction_pct": round(red * 100, 2)})
+    tail = {"tolerance_m": tol, "node_reduction_pct": round(red * 100, 2)}
+    msg = (f"按 {_fmt(tol,' m')} 容差简化「{lay.name}」，节点 {n_in} → {n_out}"
+           f"（减少 {red*100:.1f}%）。")
+    if name:
+        nl = store.add(out, name, source=lay.id, op="simplify")
+        return Result(True, msg + f" 另存为「{nl.name}」。", nl, w + wm[:1], tail)
+    return _inplace(store, lay, out, msg, w + wm[:1], tail)
 
 def _node_count(gdf: gpd.GeoDataFrame) -> int:
     try:
@@ -1035,8 +1371,11 @@ def _shape_metrics(store: Store, layer, name=None) -> Result:
             out["roundness"] = np.round(4 * np.pi * area / np.where(perim > 0, perim ** 2, np.nan), 4)
         msg = (f"为「{lay.name}」新增 面积 / 周长 / 外接矩形周长 / 周长比 / 圆度 字段"
                f"（{len(out)} 个要素）。")
-    nl = store.add(out, name or f"{lay.name}_形状指标", source=lay.id, op="shape_metrics")
-    return Result(True, msg, nl, w + wm[:1], {"features_out": len(out)})
+    if name:
+        nl = store.add(out, name, source=lay.id, op="shape_metrics")
+        return Result(True, msg + f" 另存为「{nl.name}」。", nl, w + wm[:1],
+                      {"features_out": len(out)})
+    return _inplace(store, lay, out, msg, w + wm[:1], {"features_out": len(out)})
 
 def _centroid(store: Store, layer, name=None) -> Result:
     lay = store.resolve(layer)
@@ -1300,8 +1639,11 @@ def _field_calc(store: Store, layer, field, expression, name=None) -> Result:
                     "rect_perim_m / rect_ratio / roundness），再用这些字段做计算，"
                     "例如 area_m2 / 10000。")
         raise ValueError(f"字段计算失败：{msg}{hint}")
-    nl = store.add(out, name or f"{lay.name}_计算", source=lay.id, op="field_calc")
-    return Result(True, f"在「{lay.name}」新增字段「{field}」，按 {expression} 计算完成。", nl, w, {})
+    msg = f"在「{lay.name}」新增字段「{field}」，按 {expression} 计算完成。"
+    if name:
+        nl = store.add(out, name, source=lay.id, op="field_calc")
+        return Result(True, msg + f" 另存为「{nl.name}」。", nl, w, {})
+    return _inplace(store, lay, out, msg, w)
 
 def _area_stats(store: Store, layer, group_by=None, name=None) -> Result:
     lay = store.resolve(layer)
@@ -1401,9 +1743,11 @@ def _dedupe(store: Store, layer, by_geometry=True, subset=None, name=None) -> Re
     removed = before - len(out)
     if not removed:
         return Result(True, f"「{lay.name}」没有重复要素，未生成新图层。", None, w, {"removed": 0})
-    nl = store.add(out, name or f"{lay.name}_去重", source=lay.id, op="dedupe")
-    return Result(True, f"「{lay.name}」去重：要素 {before} → {len(out)}（移除 {removed}）。", nl, w,
-                  {"removed": removed})
+    msg = f"「{lay.name}」去重：要素 {before} → {len(out)}（移除 {removed}）。"
+    if name:
+        nl = store.add(out, name, source=lay.id, op="dedupe")
+        return Result(True, msg + f" 另存为「{nl.name}」。", nl, w, {"removed": removed})
+    return _inplace(store, lay, out, msg, w, {"removed": removed})
 
 
 def _bbox_select(store: Store, layer, bbox=None, xmin=None, ymin=None, xmax=None, ymax=None,
@@ -1454,17 +1798,23 @@ def _fix(store: Store, layer, name=None) -> Result:
         return Result(True, f"「{lay.name}」几何检查通过：无效几何 0 个、空几何 0 个，"
                             f"无需修复，未生成新图层。", None, w,
                       {"repaired": 0, "empty_removed": 0})
-    nl = store.add(out, name or f"{lay.name}_修复", source=lay.id, op="fix")
-    return Result(True, f"几何修复完成：修复无效几何 {n} 个，清理空几何 {drop} 个。", nl, w,
-                  {"repaired": n, "empty_removed": drop})
+    msg = f"几何修复完成：修复无效几何 {n} 个，清理空几何 {drop} 个。"
+    tail = {"repaired": n, "empty_removed": drop}
+    if name:
+        nl = store.add(out, name, source=lay.id, op="fix")
+        return Result(True, msg + f" 另存为「{nl.name}」。", nl, w, tail)
+    return _inplace(store, lay, out, msg, w, tail)
 
 
 def _explode(store: Store, layer, name=None) -> Result:
     lay = store.resolve(layer)
     g, w = _ensure_crs(lay.gdf)
     out = g.explode(index_parts=False).reset_index(drop=True)
-    nl = store.add(out, name or f"{lay.name}_炸开", source=lay.id, op="explode")
-    return Result(True, f"多部件拆分为单部件：要素 {len(g)} → {len(out)}。", nl, w, {"features_out": len(out)})
+    msg = f"多部件拆分为单部件：要素 {len(g)} → {len(out)}。"
+    if name:
+        nl = store.add(out, name, source=lay.id, op="explode")
+        return Result(True, msg + f" 另存为「{nl.name}」。", nl, w, {"features_out": len(out)})
+    return _inplace(store, lay, out, msg, w, {"features_out": len(out)})
 
 
 def make_custom_operator(spec: dict) -> Callable:
@@ -1479,6 +1829,20 @@ def make_custom_operator(spec: dict) -> Callable:
     def _run(store: Store, layer=None, **args) -> Result:
         lay = store.resolve(layer)
         out_name = args.pop("name", None)
+        # 覆盖写入已有图层：spec 里声明 inplace=true 时，参数 target / target_layer /
+        # layer2 指向的就是要被替换的图层；算子返回的结果直接写回它，不新建图层。
+        # 老版本生成、还没写 inplace 的工具，按「描述明确说覆盖/写回目标 + 有 layer2」
+        # 兼容识别，避免用户已经保存的工具因为缺少新字段而偷偷多建一层。
+        inplace = bool(spec.get("inplace"))
+        if not inplace and "layer2" in (spec.get("params") or {}):
+            inplace = bool(re.search(
+                r"覆盖|写回|写入目标|更新目标|替换目标",
+                str(spec.get("desc") or "") + " " + str(spec.get("title") or "")))
+        target_ref = (args.get("target") or args.get("target_layer")
+                      or args.get("layer2")) if inplace else None
+        if inplace:
+            # 覆盖写入的默认语义是先替换目标内容；要追加必须显式传 replace=false。
+            args.setdefault("replace", True)
         # 参数里若是别的图层名，就地换成它的 GeoDataFrame ——
         # 这样「面内道路总长」这类跨图层算法也能写成一个算子
         for key in ("other", "mask", "layer2", "join_layer"):
@@ -1492,6 +1856,13 @@ def make_custom_operator(spec: dict) -> Callable:
         gdf, w = _ensure_crs(lay.gdf.copy())
         out, msg = custom_ops.run_op(spec, gdf, args)
         title = spec.get("title") or spec.get("name")
+        if out is not None and inplace and target_ref is not None:
+            target = store.resolve(target_ref)
+            target.gdf = out
+            target._meta = None
+            return Result(True, msg or f"「{title}」已覆盖写入「{target.name}」。",
+                          target, w, {"inplace": True, "target_id": target.id,
+                                      "features_out": len(out), "custom": spec["name"]})
         if out is None:
             return Result(True, msg or f"「{title}」执行完成。", None, w, {"custom": spec["name"]})
         nl = store.add(out, out_name or f"{lay.name}_{title}", source=lay.id, op=spec["name"])
@@ -1502,7 +1873,19 @@ def make_custom_operator(spec: dict) -> Callable:
     return _run
 
 
+#: 就地修改的算子：结果写回原图层（id 不变、面板不多行），旧数据进撤销栈。
+#: 传 `name` 才是「另存一份」；流程执行时不再给这几个算子另存副本。
+INPLACE_OPS = frozenset({
+    "fix_geometry", "field_calc", "shape_metrics", "simplify",
+    "reproject", "dedupe", "explode",
+})
+
 OPERATIONS: dict[str, Callable] = {
+    "create_layer": op_create_layer,
+    "place_lookup": op_place_lookup,
+    "draw_square": op_draw_square,
+    "draw_shape": op_draw_shape,
+    "rename_layer": op_rename_layer,
     "describe": op_describe,
     "highlight": op_highlight,
     "buffer": _buffer,

@@ -38,7 +38,7 @@ cfg_mod.CONFIG = Path(_tmp) / "settings.json"
 from app import custom_ops, tool_prefs
 from app.agent import active_tool_specs, run_plan
 from app.engine import OPERATIONS, Store
-from app.tool_catalog import tool_tree
+from app.tool_catalog import TOOL_GROUPS, tool_tree
 
 CUSTOM_CODE = 'def op(gdf, args):\n    return gdf, "ok"\n'
 
@@ -116,7 +116,7 @@ check("只留下匹配项", [i.text(0) for i in visible], ["缓冲区"])
 check("没有命中的分组被收起", dlg.tool_tree.topLevelItem(1).isHidden(), True)
 dlg.tool_search.setText("整理")
 group_hits = [i for i in leaves(dlg.tool_tree) if not i.isHidden()]
-check("按分组名筛选整组留下", len(group_hits), 7)
+check("按分组名筛选整组留下", len(group_hits), len(dict(TOOL_GROUPS)["整理"]))
 dlg.tool_search.setText("")
 check("清空搜索后全部恢复",
       len([i for i in leaves(dlg.tool_tree) if not i.isHidden()]), len(OPERATIONS))

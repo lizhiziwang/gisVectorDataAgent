@@ -1,5 +1,5 @@
-步骤卡片 1
+步骤卡片 2
 按钮数: 3 OK
-定位图层: 缩远后 167962 → 1119749，OK
-属性表: {'title': '属性表 · 地块_缓冲500.00m', 'cls': 'TableDialog'} OK
-导出菜单: {'n': 1, 'items': ['GeoJSON (.geojson)', 'GeoPackage (.gpkg)', 'Shapefile (.zip)', 'CSV 属性表 (.csv)']} OK
+定位图层: 缩远后 124201 → 837196，OK
+属性表: {'title': '属性表 · 地块_投影_缓冲500.00m', 'cls': 'TableDialog'} OK
+导出菜单: {'n': 1, 'items': ['GeoJSON (.geojson)', 'GeoPackage (.gpkg)', 'Esri FileGDB (.gdb)', 'Shapefile (.zip)', 'CSV 属性表 (.csv)']} OK

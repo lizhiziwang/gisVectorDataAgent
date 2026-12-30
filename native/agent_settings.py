@@ -29,6 +29,7 @@ from app.tool_prefs import is_enabled
 from .dialogs import ModelSettingsPage, OperatorDialog
 from .glraster import probe as probe_gl
 from .memory_panel import MemoryPage
+from .platform_page import PlatformPage
 
 
 class SkillEditDialog(QDialog):
@@ -116,10 +117,11 @@ class AgentSettingsDialog(QDialog):
     #: 工具被新增/删除/停用后通知主窗口：同步运行时状态并刷新左栏工具库。
     tools_changed = Signal()
 
-    def __init__(self, parent=None, memory=None, tab: str | None = None):
+    def __init__(self, parent=None, memory=None, tab: str | None = None,
+                 platform=None):
         super().__init__(parent)
         self.setWindowTitle("Agent 设置")
-        self.resize(760, 700)
+        self.resize(920, 760)
         self._pending: dict[str, bool] = {}
         #: 每个工具当前是否启用（值是「保存后」的状态，不是磁盘上的旧状态）
         self._tool_enabled: dict[str, bool] = {}
@@ -129,6 +131,7 @@ class AgentSettingsDialog(QDialog):
         #: 点「新建工具」并且设置保存成功后置为 True，由主窗口接去走生成流程
         self.new_tool_requested = False
         self._memory = memory
+        self._platform = platform
         cfg = load_cfg()
         vl = QVBoxLayout(self)
         vl.setContentsMargins(14, 12, 14, 12)
@@ -137,13 +140,15 @@ class AgentSettingsDialog(QDialog):
         self.tabs.setObjectName("agentSettingsTabs")
         self.model_page = None
         self.memory_page = None
+        self.platform_page = None
         self._tab_index: dict[str, int] = {}
         for key, title, widget in (
                 ("模型", "模型", self._build_model_tab(cfg)),
                 ("记忆", "记忆", self._build_memory_tab()),
                 ("技能", "技能", self._build_skills_tab()),
                 ("工具", "工具", self._build_tools_tab()),
-                ("通用", "通用", self._build_general_tab(cfg))):
+                ("通用", "通用", self._build_general_tab(cfg)),
+                ("平台", "平台", self._build_platform_tab())):
             self._tab_index[key] = self.tabs.addTab(widget, title)
         if tab in self._tab_index:
             self.tabs.setCurrentIndex(self._tab_index[tab])
@@ -167,6 +172,22 @@ class AgentSettingsDialog(QDialog):
         if is_ready(cfg):
             return f"● 大模型规划 · {cfg.get('model') or '已配置'}"
         return "● 规则引擎 · 离线可用（接上模型后可以用更自由的说法）"
+
+    # ------------------------------------------------------------- 平台
+    def _build_platform_tab(self) -> QWidget:
+        if self._platform is None:
+            w = QWidget()
+            vl = QVBoxLayout(w)
+            lab = QLabel("平台初始化失败：没有加载到 app.agent_platform。\n\n"
+                         "检查 data/ 是否可读，或重启应用后再试。")
+            lab.setObjectName("muted")
+            lab.setWordWrap(True)
+            vl.addWidget(lab)
+            vl.addStretch(1)
+            return w
+        self.platform_page = PlatformPage(self._platform, self)
+        self.platform_page.changed.connect(self.tools_changed.emit)
+        return self.platform_page
 
     # ------------------------------------------------------------- 模型
     def _build_model_tab(self, cfg: dict) -> QWidget:

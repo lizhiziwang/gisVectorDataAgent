@@ -324,7 +324,7 @@ def _path_polys(geoms, sel, get_parts, get_rings, get_coordinates,
 
     import shapely as _shapely
 
-    from .mapview import BATCH_FEATURES, BATCH_VERTS
+    from .mapview import BATCH_FEATURES, BATCH_VERTS, MapView
 
     sub = geoms[sel]
     n_parts = _shapely.get_num_geometries(sub)
@@ -360,7 +360,9 @@ def _path_polys(geoms, sel, get_parts, get_rings, get_coordinates,
     bx0l, bx1l, by0l, by1l = bx0.tolist(), bx1.tolist(), by0.tolist(), by1.tolist()
 
     paths, bounds = [], []
-    path = QPainterPath()
+    # 面路径必须用非零绕数：一条路径里合并了几百个要素，奇偶填充会把
+    # 重叠/重复入库的宗地判成「洞」（放大后整块变空心）。见 MapView._poly_path。
+    path = MapView._poly_path()
     bb = [1e9, 1e9, -1e9, -1e9]
     nf = 0
     nv = 0
@@ -393,7 +395,7 @@ def _path_polys(geoms, sel, get_parts, get_rings, get_coordinates,
             if bb[0] <= bb[2]:
                 paths.append(path)
                 bounds.append(bb)
-            path = QPainterPath()
+            path = MapView._poly_path()
             bb = [1e9, 1e9, -1e9, -1e9]
             nf = 0
             nv = 0

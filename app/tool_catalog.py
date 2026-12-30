@@ -12,14 +12,18 @@ from . import tool_prefs
 from .tool_prefs import is_enabled
 
 #: 一级「矢量」下的功能分组。自定义矢量工具按 TOOL_GROUP 归位。
+#: 内置算子按自己的「分组」登记在这里 —— 漏登记的会落到末尾的「其它」，
+#: 所以新增算子时记得同步这一张表。
 TOOL_GROUPS = [
-    ("概览", ["describe", "highlight"]),
-    ("几何构造", ["buffer", "centroid", "convex_hull", "min_rect", "voronoi", "grid"]),
+    ("概览", ["describe", "highlight", "create_layer"]),
+    ("查询", ["place_lookup"]),
+    ("几何构造", ["buffer", "centroid", "convex_hull", "min_rect", "voronoi", "grid",
+                  "draw_shape", "draw_square"]),
     ("叠加分析", ["clip", "intersect", "union", "erase"]),
     ("邻近与连接", ["sjoin", "nearest", "bbox_select"]),
     ("属性与统计", ["filter", "field_calc", "area_stats", "shape_metrics"]),
     ("整理", ["dissolve", "merge", "dedupe", "simplify", "reproject",
-              "fix_geometry", "explode"]),
+              "fix_geometry", "explode", "rename_layer"]),
 ]
 
 #: 一级「栅格」下的功能分组。栅格算子不和矢量混在一个平铺列表里。

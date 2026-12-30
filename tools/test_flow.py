@@ -270,6 +270,29 @@ def test_ui():
     check("下游节点知道上游", dlg.edge_sources(dst.node_id, "layer"), [src.node_id])
     check("属性面板有内容", dlg.props_layout.count() > 3, True)
 
+    # 节点必须能用鼠标拖动。回归：dialog.dragging_edge_from 没在 __init__ 里初始化，
+    # FlowNodeItem.mouseMoveEvent 一进去就 AttributeError，基类的拖动逻辑没执行，
+    # 现象就是「节点拖不动」。
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    dlg.show()
+    app.processEvents()
+    # 拖最上面的 dst：两个节点位置相近，src 会被 dst 的包围盒压住
+    grip = dlg.view.mapFromScene(dst.mapToScene(QPointF(dst.W / 2, dst.HEADER / 2)))
+    pos0 = dst.pos()
+    QTest.mousePress(dlg.view.viewport(), Qt.LeftButton, Qt.NoModifier, grip)
+    app.processEvents()
+    QTest.mouseMove(dlg.view.viewport(), grip + QPoint(60, 24))
+    app.processEvents()
+    QTest.mouseRelease(dlg.view.viewport(), Qt.LeftButton, Qt.NoModifier,
+                       grip + QPoint(60, 24))
+    app.processEvents()
+    moved = dst.pos() - pos0
+    check("节点可拖动", (round(moved.x()), round(moved.y())), (60, 24))
+    check("拖动后的位置写回节点", (round(dst.node["x"]), round(dst.node["y"])),
+          (round(dst.pos().x()), round(dst.pos().y())))
+
     dlg.run_flow()
     t0 = time.time()
     while dlg._runner is not None and time.time() - t0 < 30:
@@ -284,6 +307,33 @@ def test_ui():
     check("运行日志有内容", "执行完成" in dlg.log.toPlainText(), True)
     row_bottom = src.HEADER + src.SUMMARY + src.ROW * max(1, len(src.inputs()))
     check("节点底部状态不压住输入行", src.height() - src.FOOTER - 2 >= row_bottom + 6, True)
+
+    # 回归：加节点时属性面板旧控件不能弹成独立窗口。add_tool 会拆掉上一份表单，
+    # 老写法 setParent(None) 让控件变成顶层窗口、随后又被 show 出来（一串小弹窗）。
+    from PySide6.QtCore import QEvent, QObject
+
+    class _PopupWatch(QObject):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def eventFilter(self, obj, ev):  # noqa: N802
+            if ev.type() == QEvent.Show and hasattr(obj, "isWindow") and obj.isWindow():
+                if obj.parent() is None and obj not in (win, dlg):
+                    self.seen.append(type(obj).__name__)
+            return False
+
+    watch = _PopupWatch()
+    app.installEventFilter(watch)
+    try:
+        dlg.add_tool("dissolve")
+        app.processEvents()
+    finally:
+        app.removeEventFilter(watch)
+    check("加节点不弹独立小窗口", watch.seen, [])
+    check("加节点后没有残留浮窗",
+          [type(w).__name__ for w in app.topLevelWidgets()
+           if w.isVisible() and w.parent() is None and w not in (win, dlg)], [])
 
     # 属性面板修改参数要能写回节点
     dlg._refresh_props(src)

@@ -271,6 +271,44 @@ def ambiguity_question(mentions: list[Mention]) -> dict | None:
     }
 
 
+def apply_choice(mentions: list[Mention], answer: str) -> int:
+    """把「用户刚才选的答案」落到有歧义的提及上，返回解决掉的条数。
+
+    为什么需要它：歧义问题问的是 `@` 后面那截短名字（`..._墓地（骨灰堂）`），
+    而选项是真实图层全名（`..._墓地（骨灰堂）项目_林地审批数据库.../..._红线`）。
+    用户点完选项，`on_send` 拿到的文本里那个 `@短名字` 还在，于是又判成有歧义、
+    再问一遍 —— 表现就是「点了没反应、同一个问题一直循环」。所以先拿答案去对
+    候选图层名：对得上就直接落定。
+
+    只在候选里能唯一对上时才落定：一个名字是另一个的前缀/子串（小区 / 小区_合并）
+    时宁可不猜，让上层继续问或叫用户点名。
+    """
+    ans = str(answer or "").strip()
+    if not ans:
+        return 0
+    fixed = 0
+    for mn in mentions:
+        if not mn.candidates:
+            continue
+        exact = [lay for lay in mn.candidates if lay.name == ans]
+        if exact:
+            lay = exact[0]
+        else:
+            subs = [lay for lay in mn.candidates if lay.name and lay.name in ans]
+            subs.sort(key=lambda l: -len(l.name))
+            # 最长的那截必须比其他候选明显更长，否则就是「小区 vs 小区_合并」那种
+            # 互相包含的情况，选不出来。
+            if not subs:
+                continue
+            if len(subs) > 1 and len(subs[0].name) == len(subs[1].name):
+                continue
+            lay = subs[0]
+        mn.layer_id, mn.layer, mn.exact = lay.id, lay, True
+        mn.candidates, mn.reason = [], ""
+        fixed += 1
+    return fixed
+
+
 def not_found_note(mentions: list[Mention]) -> str:
     """没解析到的提及 → 给用户的一句话说明。"""
     bad = [m for m in mentions if not m.resolved and not m.candidates]

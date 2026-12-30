@@ -118,8 +118,19 @@ def main() -> int:
     print("[6] 计划卡状态")
     from native.chat import PlanCard
 
+    # 回归：建计划卡时不能冒顶层小窗口。曾经在 addWidget 之前对没父控件的
+    # detail 标签调 setVisible(True)，Qt 会把它当独立窗口显示出来（启动恢复
+    # 会话时一串小窗口闪过的元凶）。
+    before_visible = {w for w in app.topLevelWidgets() if w.isVisible()}
     card = PlanCard([{"tool": "buffer", "label": "缓冲区",
-                      "detail": "对点位做缓冲区"}])
+                      "detail": "对点位做缓冲区"},
+                     {"tool": "dissolve", "label": "融合"}])
+    app.processEvents()
+    extra = [type(w).__name__ for w in app.topLevelWidgets()
+             if w.isVisible() and w not in before_visible]
+    check("计划卡不弹独立窗口", extra, [])
+    check("有详情的行显示 detail", card._rows[0]["detail"].isHidden(), False)
+    check("没详情的行收起 detail", card._rows[1]["detail"].isHidden(), True)
     card.update_step(0, {"status": "confirm"})
     check("显示待确认", card._rows[0]["state"].text(), "待确认")
     card.update_step(0, {"status": "skipped", "message": "用户跳过"})

@@ -43,6 +43,9 @@ def prepare_app(app) -> bool:
 
 
 def main() -> int:
+    from native.memory_limit import apply_desktop_memory_limit
+
+    memory_limit_active = apply_desktop_memory_limit()
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
 
@@ -73,6 +76,9 @@ def main() -> int:
         # 让输入框右键菜单 / 文件对话框走 Qt 自带中文翻译
         install_qt_translations(app)
         win = MainWindow(on_stage=splash.stage if splash is not None else None)
+        if sys.platform == "win32" and not memory_limit_active:
+            win.map.set_low_memory(True, rerender=False)
+            win.set_status("Windows 未能设置驻留内存上限，已启用低内存渲染")
         win.show()
     except Exception:
         # 出错先收掉启动画面：它是置顶窗口，留着会把错误弹窗压在下面
@@ -85,6 +91,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # 打包自检（GisAgent.exe --selftest）：不进 Qt 事件循环，结果写 data/selftest.log。
+    # 放在下面的异常兜底之前，自检失败时不该再弹「启动失败」对话框。
+    if "--selftest" in sys.argv:
+        from native.selftest import run as _selftest
+
+        sys.exit(_selftest())
     try:
         code = main()
     except Exception:

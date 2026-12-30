@@ -204,4 +204,33 @@ mv.close()
 mv.deleteLater()
 app.processEvents()
 print("\n" + ("全部通过" if not FAIL else f"失败 {len(FAIL)} 项：" + ", ".join(FAIL)))
+
+# ---------------------------------------------------------------- 5 大 GeoParquet 流式读取和属性拾取
+print("\n[5] 大 GeoParquet 跳过超预算缓存，行组筛选保留源文件行号")
+import geopandas as gpd
+from shapely.geometry import Point
+
+from app.vector_provider import VectorProvider
+
+pq_path = tmp / "bounded.parquet"
+gpd.GeoDataFrame(
+    {"name": ["a", "b", "c", "d"]},
+    geometry=[Point(0, 0), Point(1, 1), Point(10, 10), Point(11, 11)],
+    crs=4326,
+).to_parquet(pq_path, row_group_size=2)
+provider = VectorProvider(pq_path)
+provider._render_cache_limit = 1
+batches = list(provider.iter_bbox((-.1, -.1, 11.1, 11.1), simplify_tol=1e-5))
+check("流式仍然读取全部要素", sum(map(len, batches)), 4)
+check("超预算时没有整层几何缓存", provider._render_cache_bytes, 0)
+check("建立了两个行组的包围盒", len(provider._parquet_group_bounds), 2)
+check("跳过前置行组后仍能拾取源文件第 3 行", provider.hit_test(10, 10, .001),
+      (2, {"name": "c"}))
+
+if sys.platform == "win32":
+    resident_limit = run_py(
+        "from native.memory_limit import apply_desktop_memory_limit;"
+        "print(apply_desktop_memory_limit())")
+    check("Windows 可设置并读回工作集上限", resident_limit, "True")
+
 raise SystemExit(1 if FAIL else 0)

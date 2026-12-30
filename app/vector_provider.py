@@ -69,9 +69,11 @@ class VectorProvider:
         #: 同一比例尺内复用整层简化结果，平移只做 bbox 过滤。
         self._render_cache: dict[float, tuple] = {}
         self._render_cache_bytes = 0
-        self._render_cache_limit = 96 * 1024 * 1024
+        self._render_cache_sizes: dict[float, int] = {}
+        # 每个行组只留四个边界值，缩放后可以跳过屏幕外的行组。
+        self._parquet_group_bounds: dict[int, tuple[float, ...]] = {}
+        self._render_cache_limit = 24 * 1024 * 1024
         #: 只加载属性列的小表，供大图层点击拾取查属性；绝不带几何。
-        self._attrs_table = None
         #: 属性表打开时缓存的 pandas DataFrame（只含非几何列）。
         self._attrs_df = None
         #: 单要素几何缓存：属性表点行时 highlight + zoom 会连查两次。
@@ -198,7 +200,7 @@ class VectorProvider:
         except Exception:
             pass
 
-    def _parquet_row_group_batches(self, columns, batch_size: int):
+    def _parquet_row_group_batches(self, columns, batch_size: int, source_bbox=None):
         """按 row group 逐个读，读完立即释放 ParquetFile 持有的 column chunk。
 
         同一个 `ParquetFile.iter_batches()` 扫多个 row group 时，PyArrow 会把
@@ -207,32 +209,40 @@ class VectorProvider:
         """
         import pyarrow.parquet as pq
 
-        pf0 = None
         try:
-            pf0 = pq.ParquetFile(self.path)
-            nrg = int(pf0.metadata.num_row_groups)
+            metadata = pq.read_metadata(self.path)
         except Exception:
             return
-        finally:
-            try:
-                del pf0
-            except Exception:
-                pass
-            self._release_arrow_memory()
 
-        for rg in range(nrg):
+        start = 0
+        for rg in range(metadata.num_row_groups):
+            end = start + metadata.row_group(rg).num_rows if source_bbox is not None else 0
+            offset, start = start, end
+            if source_bbox is not None and rg in self._parquet_group_bounds:
+                bounds = self._parquet_group_bounds[rg]
+                if not bounds:
+                    continue
+                left, bottom, right, top = bounds
+                x0, y0, x1, y1 = source_bbox
+                if right < x0 or left > x1 or top < y0 or bottom > y1:
+                    continue
             pf = None
             try:
-                pf = pq.ParquetFile(self.path)
-                yield from pf.iter_batches(
-                    batch_size=batch_size, row_groups=[rg], columns=columns)
+                # 复用页脚，避免每个小行组都重新分配整份元数据。
+                pf = pq.ParquetFile(self.path, metadata=metadata, pre_buffer=False)
+                for batch in pf.iter_batches(batch_size=batch_size, row_groups=[rg],
+                                             columns=columns, use_threads=False):
+                    if source_bbox is None:
+                        yield batch
+                    else:
+                        first = offset
+                        offset += batch.num_rows
+                        yield batch, rg, first, offset == end
             except Exception:
                 continue
             finally:
-                try:
-                    del pf
-                except Exception:
-                    pass
+                if pf is not None:
+                    pf.close()
                 self._release_arrow_memory()
 
     def _ensure_parquet_bounds(self) -> None:
@@ -766,70 +776,57 @@ class VectorProvider:
                                            pad=float(use_key) * 2.0)
             return
 
-        # 缓存必须是整层范围，不能只缓存当前视口：否则平移到视口外就失效。
-        full_bbox = None
+        # GEOS 对象、索引和包围盒也占内存。超预算的图层直接扫当前窗口，
+        # 避免在整层 QPainterPath 与当前渲染批次之外再留一份完整几何。
+        feature_bytes = 176
+        if self.count <= 0 or self.count * feature_bytes >= self._render_cache_limit:
+            yield from self._iter_parquet_bbox(bbox4326, batch_size=batch_size,
+                                               simplify_tol=simplify_tol)
+            return
+
         try:
             full_bbox = self.wgs_bounds
         except Exception:
             full_bbox = None
         if not full_bbox:
-            full_bbox = tuple(bbox4326)
+            yield from self._iter_parquet_bbox(bbox4326, batch_size=batch_size,
+                                               simplify_tol=simplify_tol)
+            return
 
-        geoms_out = []
-        bounds_out = []
-        indices_out = []
+        chunks = []
         nbytes = 0
-        try:
-            for batch, idxs in self._iter_parquet_bbox(
-                    full_bbox, batch_size=min(max(1, int(batch_size)), 512),
-                    simplify_tol=bucket, with_indices=True):
-                if batch is None or len(batch) == 0:
-                    continue
-                try:
-                    g = np.asarray(batch)
-                    if g.dtype == object:
-                        g = np.asarray(list(g), dtype=object)
-                    b = shapely.bounds(g)
-                except Exception:
-                    continue
-                geoms_out.append(g)
-                bounds_out.append(b)
-                indices_out.append(np.asarray(idxs, dtype=np.int64))
-                try:
-                    nbytes += int(shapely.get_num_coordinates(g).sum()) * 16
-                except Exception:
-                    nbytes += len(g) * 64
-                yield from self._filter_cached(g, b, bbox4326, batch_size,
-                                               pad=float(bucket) * 2.0)
-        except Exception:
-            pass
+        cacheable = True
+        for batch, idxs in self._iter_parquet_bbox(
+                full_bbox, batch_size=min(max(1, int(batch_size)), 512),
+                simplify_tol=bucket, with_indices=True):
+            if batch is None or len(batch) == 0:
+                continue
+            geoms = np.asarray(batch)
+            bounds = shapely.bounds(geoms)
+            if cacheable:
+                nbytes += len(geoms) * feature_bytes
+                nbytes += int(shapely.get_num_coordinates(geoms).sum()) * 24
+                if nbytes <= self._render_cache_limit:
+                    chunks.append((geoms, bounds, idxs))
+                else:
+                    chunks.clear()
+                    cacheable = False
+            yield from self._filter_cached(geoms, bounds, bbox4326, batch_size,
+                                           pad=float(bucket) * 2.0)
 
-        if not geoms_out:
+        if not chunks:
             return
-        try:
-            geoms = np.concatenate(geoms_out)
-            bounds = np.concatenate(bounds_out)
-            indices = np.concatenate(indices_out)
-        except Exception:
-            return
+        geoms, bounds, indices = (np.concatenate(parts) for parts in zip(*chunks))
         with self._lock:
             if bucket in self._render_cache:
                 return
-            self._render_cache[bucket] = (geoms, bounds, indices)
-            self._render_cache_bytes += int(nbytes)
-            # 只保留当前比例尺附近的几个档位；超出按写入顺序淘汰。
-            while (self._render_cache_bytes > self._render_cache_limit
-                   and len(self._render_cache) > 1):
+            while self._render_cache and self._render_cache_bytes + nbytes > self._render_cache_limit:
                 old_key = next(iter(self._render_cache))
-                if old_key == bucket:
-                    old_key = next(reversed(self._render_cache))
-                old_geoms, _old_bounds, _old_idx = self._render_cache.pop(old_key)
-                try:
-                    self._render_cache_bytes -= int(
-                        shapely.get_num_coordinates(old_geoms).sum()) * 16
-                except Exception:
-                    self._render_cache_bytes -= 0
-                self._render_cache_bytes = max(0, self._render_cache_bytes)
+                del self._render_cache[old_key]
+                self._render_cache_bytes -= self._render_cache_sizes.pop(old_key)
+            self._render_cache[bucket] = (geoms, bounds, indices)
+            self._render_cache_sizes[bucket] = nbytes
+            self._render_cache_bytes += nbytes
 
     def _pick_cached_bucket(self, target: float) -> float | None:
         """在已有简化档位里找一个与目标相差不超过 2.5 倍的缓存。
@@ -891,12 +888,8 @@ class VectorProvider:
         if self._is_parquet:
             import pyarrow.parquet as pq
 
-            table = self._attrs_table
-            if table is None:
-                table = pq.read_table(self.path, columns=cols)
+            table = pq.read_table(self.path, columns=cols)
             df = table.to_pandas()
-            # 同一份数据不要同时留 Arrow 和 pandas 两份；后面 attrs_at 走 df。
-            self._attrs_table = None
             del table
             self._release_arrow_memory()
         else:
@@ -987,28 +980,31 @@ class VectorProvider:
         if not self._is_parquet:
             return {}
         try:
-            import pyarrow as pa
             import pyarrow.parquet as pq
 
-            if self._attrs_table is None:
-                cols = self._attr_columns()
-                if not cols:
-                    return {}
-                self._attrs_table = pq.read_table(self.path, columns=cols)
-            if row < 0 or row >= self._attrs_table.num_rows:
+            cols = self._attr_columns()
+            if not cols or not 0 <= row < self.count:
                 return {}
-            take = self._attrs_table.take(pa.array([int(row)]))
-            vals = take.to_pylist()
-            return dict(vals[0]) if vals else {}
+            with pq.ParquetFile(self.path) as parquet:
+                offset = int(row)
+                for rg in range(parquet.num_row_groups):
+                    rows = parquet.metadata.row_group(rg).num_rows
+                    if offset < rows:
+                        table = parquet.read_row_group(rg, columns=cols, use_threads=False)
+                        values = table.slice(offset, 1).to_pylist()
+                        return dict(values[0]) if values else {}
+                    offset -= rows
+            return {}
         except Exception:
             return {}
+        finally:
+            self._release_arrow_memory()
 
     def hit_test(self, lon: float, lat: float, tol: float):
         """大图层点击命中的轻量查询。
 
-        GeoParquet 用渲染 LOD 缓存里的简化几何找候选，再按源文件行号只读
-        **属性列**；非 GeoParquet 走 provider 的小 bbox 读取。绝不调用
-        `Layer.gdf`，否则 21k 块 / 4480 万顶点会瞬间把内存推到数 GB。
+        GeoParquet 使用小范围查询，只扫相交的行组并读取命中行的属性。
+        非 GeoParquet 走 provider 的小 bbox 读取；都不需要全量加载几何。
         返回 `(行号, 属性)` 或 None。
         """
         if tol <= 0:
@@ -1022,28 +1018,18 @@ class VectorProvider:
         pt = Point(float(lon), float(lat))
 
         if self._is_parquet:
-            with self._lock:
-                if not self._render_cache:
-                    return None
-                # 用最细的一档做命中判断，误差最小
-                key = min(self._render_cache)
-                geoms, bounds, indices = self._render_cache[key]
-            if geoms is None or len(geoms) == 0:
-                return None
-            pad = max(float(key) * 2.0, float(tol))
-            mask = ((bounds[:, 0] <= lon + pad) & (bounds[:, 2] >= lon - pad)
-                    & (bounds[:, 1] <= lat + pad) & (bounds[:, 3] >= lat - pad))
-            sel = np.nonzero(mask)[0]
-            if sel.size == 0:
-                return None
-            if sel.size > 3000:
-                sel = sel[:3000]
-            dist = shapely.distance(geoms[sel], pt)
-            k = int(np.argmin(dist))
-            if float(dist[k]) <= tol:
-                row = int(indices[sel[k]])
-                return row, self.attrs_at(row)
-            return None
+            bbox = (lon - tol, lat - tol, lon + tol, lat + tol)
+            best_row = None
+            best_distance = float(tol)
+            for batch, indices in self._iter_parquet_bbox(bbox, with_indices=True):
+                distances = shapely.distance(batch, pt)
+                matches = np.flatnonzero(distances <= best_distance)
+                if len(matches):
+                    k = int(matches[np.argmin(distances[matches])])
+                    best_row, best_distance = int(indices[k]), float(distances[k])
+                    if best_distance == 0:
+                        break
+            return (best_row, self.attrs_at(best_row)) if best_row is not None else None
 
         # Shapefile / GPKG 等：只读光标周围的小 bbox，属性随小表返回
         try:
@@ -1090,38 +1076,45 @@ class VectorProvider:
         # 大多边形图层不能按 4096 个要素解码：单个 batch 的 shapely 对象
         # 就能到几百 MB。按 batch 解码后仍然逐批产出，屏幕渲染不需要更大。
         bs = min(max(1, int(batch_size)), 512)
-        row0 = 0
-        # 渲染只吃几何；不要把属性列也读进 Arrow batch。
-        for batch in self._parquet_row_group_batches(
-                columns=[self._geom_name], batch_size=bs):
-            n = int(batch.num_rows)
-            start = row0
-            row0 += n
-            if n == 0:
-                continue
+        group = -1
+        group_bounds = None
+        complete = True
+        for batch, rg, start, last in self._parquet_row_group_batches(
+                columns=[self._geom_name], batch_size=bs, source_bbox=bbox):
+            if group != rg:
+                group, group_bounds, complete = rg, None, True
             try:
                 gi = batch.schema.get_field_index(self._geom_name)
                 if gi < 0:
                     return
                 wkb = batch.column(gi).to_numpy(zero_copy_only=False)
                 geoms = np.asarray(shapely.from_wkb(wkb))
-            except Exception:
-                continue
-            if len(geoms) == 0:
-                continue
-            idx = np.arange(start, start + len(geoms), dtype=np.int64)
-            # 先按几何包围盒筛掉屏幕外要素；对 44M 顶点的图层也只是
-            # 当前 batch 的 bounds 数组，不累积。
-            try:
                 b = shapely.bounds(geoms)
-                mask = ((b[:, 2] >= x0) & (b[:, 0] <= x1)
-                        & (b[:, 3] >= y0) & (b[:, 1] <= y1))
-                if not mask.any():
-                    continue
-                geoms = geoms[mask]
-                idx = idx[mask]
             except Exception:
-                pass
+                complete = False
+                continue
+
+            if rg not in self._parquet_group_bounds:
+                finite = b[np.isfinite(b).all(axis=1)]
+                if len(finite):
+                    row_bounds = (finite[:, 0].min(), finite[:, 1].min(),
+                                  finite[:, 2].max(), finite[:, 3].max())
+                    if group_bounds is None:
+                        group_bounds = row_bounds
+                    else:
+                        group_bounds = (min(group_bounds[0], row_bounds[0]),
+                                        min(group_bounds[1], row_bounds[1]),
+                                        max(group_bounds[2], row_bounds[2]),
+                                        max(group_bounds[3], row_bounds[3]))
+                if last and complete:
+                    self._parquet_group_bounds[rg] = group_bounds or ()
+
+            mask = ((b[:, 2] >= x0) & (b[:, 0] <= x1)
+                    & (b[:, 3] >= y0) & (b[:, 1] <= y1))
+            if not mask.any():
+                continue
+            geoms = geoms[mask]
+            idx = start + np.flatnonzero(mask) if with_indices else None
             if simplify_tol > 0:
                 geoms = self._simplify_source(geoms, simplify_tol, bbox4326)
             if transformer is not None:

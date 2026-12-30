@@ -21,7 +21,7 @@ import json
 import time
 from typing import Any, Callable
 
-from .engine import OPERATIONS, Store
+from .engine import INPLACE_OPS, OPERATIONS, Store
 from .tool_registry import REGISTRY
 
 #: 节点里可以接收上游图层的参数名。工具库新增同类参数时只改这一处。
@@ -477,13 +477,41 @@ def execute_flow(store: Store, flow: dict,
                         out.append(lay.id)
                     clean[port] = out
 
+            if tool in INPLACE_OPS and clean.pop("name", None):
+                # 早先 Agent 搭的流程会给「修复」带个输出名，按新语义那等于另存一份
+                # `_修复` 副本；流程里默认就地改原层，要副本请自己加复制图层节点。
+                lines.append("  · 就地算子不另存副本，直接改原图层（要副本请加「复制图层」节点）")
+            if tool == "export_gdb":
+                # 导出 GDB 不是「算子」：它只碰文件、不产出图层，走 run_plan 里
+                # 同一条实现（`_export_gdb_step`），流程里也要能直接跑。
+                from .agent import _export_gdb_step
+
+                gstep, gline = _export_gdb_step(store, dict(clean))
+                elapsed = round(time.time() - t0, 3)
+                results[nid] = None
+                steps.append({"id": nid, "tool": tool, "title": title, "status": "ok",
+                              "message": gstep["message"], "warnings": gstep["warnings"],
+                              "data": gstep["data"], "elapsed": elapsed, "layer": None,
+                              "edited": False})
+                lines.append(gline)
+                emit("ok", {"id": nid, "tool": tool, "title": title,
+                            "message": gline, "layer": None, "elapsed": elapsed})
+                continue
+
+            if tool not in OPERATIONS:
+                raise ValueError(f"算子「{title}」没有可在流程里执行的实现")
             res = OPERATIONS[tool](store, **clean)
             elapsed = round(time.time() - t0, 3)
             status = "ok" if res.ok else "warn"
             layer_meta = res.layer.meta() if res.layer else None
+            # 就地改（修复/字段计算…）返回的就是输入端那层，不是新图层
+            edited = bool(res.layer is not None
+                          and isinstance(clean.get("layer"), str)
+                          and res.layer.id == clean["layer"])
             if res.layer is not None:
                 results[nid] = res.layer.id
-                created.append(layer_meta)
+                if not edited:
+                    created.append(layer_meta)
             else:
                 # 不产图层的算子（体检 / 高亮 / 统计表）：下游若硬接就拿输入层顶上，
                 # 和 run_plan 里「$prev 指向输入层」的旧约定保持一致。
@@ -496,11 +524,12 @@ def execute_flow(store: Store, flow: dict,
                 results[nid] = src
             steps.append({"id": nid, "tool": tool, "title": title, "status": status,
                           "message": res.message, "warnings": res.warnings,
-                          "data": res.data, "elapsed": elapsed, "layer": layer_meta})
+                          "data": res.data, "elapsed": elapsed, "layer": layer_meta,
+                          "edited": edited})
             lines.append(res.message)
             emit(status, {"id": nid, "tool": tool, "title": title,
                           "message": res.message, "layer": layer_meta,
-                          "elapsed": elapsed})
+                          "edited": edited, "elapsed": elapsed})
             for w in res.warnings or []:
                 lines.append("  ! " + w)
         except Exception as e:                  # noqa: BLE001
@@ -636,7 +665,13 @@ def _flow_prompt(store: Store | None, current: dict | None,
         "8. 用户说「在现有流程后面加一步」时，以 <CURRENT_FLOW> 为基础只做增量修改，"
         "保留原有节点 id 和连线，新节点接着编号。\n"
         "9. 距离单位用 m/km，EPSG 只写数字（4326、4544）；点图层才能做泰森多边形；"
-        "裁剪/擦除的 mask 必须是面图层。"
+        "裁剪/擦除的 mask 必须是面图层。\n"
+        "10. fix_geometry / field_calc / shape_metrics / simplify / reproject / dedupe / "
+        "explode 是**就地改**：直接连上游的 layer 端口，**不要传 name**（传了会另存出 "
+        "`_修复` `_计算` 这种副本，图层面板就乱了）；要保留原件就先加一个复制图层的节点。\n"
+        "11. 导出 gdb 用 export_gdb 节点：args.layers 写要导出的图层名数组"
+        "（也可以不写，改成给 layers 端口连多条边），args.name 可省；"
+        "它只写文件、不产出新图层，所以放在流程末端。"
     )
 
 

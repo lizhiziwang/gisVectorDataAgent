@@ -213,6 +213,60 @@ def _build_ollama(cfg, msgs, json_mode, max_tokens, base, model, ov) -> tuple[st
 
 
 # --------------------------------------------------------------------------- 响应
+def parse_reasoning(fmt: str, data: Any) -> str:
+    """取出模型的「思考过程」（推理模型才有；取不到就返回空串）。
+
+    各家放的位置不一样：
+    · OpenAI 兼容（deepseek-reasoner / vLLM）：``choices[0].message.reasoning_content``
+      （少数实现叫 reasoning / thinking）；
+    · Anthropic：``content`` 里 type=thinking 的块；
+    · Gemini：``parts`` 里带 ``thought=true`` 的文本；
+    · OpenAI Responses：``output`` 里 type=reasoning 的 summary。
+    """
+    try:
+        if not isinstance(data, dict):
+            return ""
+        fmt = (fmt or DEFAULT_FORMAT).strip() or DEFAULT_FORMAT
+        if fmt == "anthropic":
+            blocks = data.get("content") or []
+            out = [str(b.get("thinking") or b.get("text") or "")
+                   for b in blocks
+                   if isinstance(b, dict) and b.get("type") in ("thinking", "reasoning")]
+            return "\n".join(x for x in out if x.strip())
+        if fmt == "gemini":
+            cand = (data.get("candidates") or [{}])[0] or {}
+            parts = ((cand.get("content") or {}).get("parts") or [])
+            out = [str(p.get("text") or "") for p in parts
+                   if isinstance(p, dict) and p.get("thought")]
+            return "\n".join(x for x in out if x.strip())
+        if fmt == "openai_responses":
+            out = []
+            for item in data.get("output") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") not in ("reasoning", "reasoning_summary"):
+                    continue
+                for s in (item.get("summary") or item.get("content") or []):
+                    if isinstance(s, dict) and s.get("text"):
+                        out.append(str(s["text"]))
+            return "\n".join(x for x in out if x.strip())
+        # openai_chat / ollama / 其它兼容实现
+        msg = (((data.get("choices") or [{}])[0] or {}).get("message") or {})
+        for key in ("reasoning_content", "reasoning", "thinking"):
+            val = msg.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+            if isinstance(val, list):
+                bits = [str(v.get("text") if isinstance(v, dict) else v)
+                        for v in val]
+                text = "\n".join(b for b in bits if b and b.strip())
+                if text:
+                    return text
+        return ""
+    except Exception:                           # noqa: BLE001
+        return ""
+
+
 def parse_response(fmt: str, data: Any) -> tuple[str, str]:
     """从厂商响应里取出 (content, finish_reason)。
 

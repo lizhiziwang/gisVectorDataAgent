@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QRect, QSize, QThread, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QMenu,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QMenu,
                                QTextEdit, QVBoxLayout, QWidget)
 
 from .format import kv_text
-from .icons import panel_icon
 
 
 def _send_icon(busy: bool = False, color: str = "#ffffff", px: int = 16) -> QIcon:
@@ -256,7 +255,10 @@ class StepCard(QFrame):
 
         if step.get("layer"):
             lay = step["layer"]
-            if str(lay.get("geomType") or "") == "Raster":
+            if step.get("edited"):
+                # 就地改原图层：不新建一层，任务卡上要让人一眼看出「这层被改了」。
+                tag = f"✎ 就地修改「{lay.get('name')}」· {lay.get('count')} 要素 · 可撤销"
+            elif str(lay.get("geomType") or "") == "Raster":
                 r = lay.get("raster") or {}
                 tag = (f"＋ 新栅格图层「{lay.get('name')}」· "
                        f"{r.get('width')}×{r.get('height')} 像元 · {r.get('bands')} 波段")
@@ -285,6 +287,14 @@ class StepCard(QFrame):
             b = QPushButton(f"下载 {fmt.upper()}")
             b.setObjectName("tiny")
             b.clicked.connect(lambda _checked=False, lid=lid, fmt=fmt: win.export_layer(lid, fmt))
+            acts.addWidget(b)
+        gdb_path = (step.get("data") or {}).get("path") if step.get("tool") == "export_gdb" else ""
+        if gdb_path:
+            # 已经真的落盘了，给个「打开所在文件夹」，不用用户自己翻桌面
+            b = QPushButton("打开所在文件夹")
+            b.setObjectName("tiny")
+            b.clicked.connect(
+                lambda _checked=False, p=str(gdb_path): win.open_in_explorer(p))
             acts.addWidget(b)
         acts.addStretch(1)
         if acts.count() > 1:
@@ -361,11 +371,15 @@ class PlanCard(QFrame):
         "ok": "#3f7d58",
         "warn": "#d8a54a",
         "error": "#b04a3f",
+        "failed": "#b04a3f",
+        "done": "#3f7d58",
+        "replanned": "#d8a54a",
         "skipped": "#a9a396",
         "cancelled": "#b04a3f",
     }
 
-    def __init__(self, plan: list[dict], source: str = "", win=None, avail: int = 300):
+    def __init__(self, plan: list[dict], source: str = "", win=None, avail: int = 300,
+                 title_text: str = "工具调用计划"):
         super().__init__()
         self.setObjectName("planCard")
         self._win = win
@@ -382,7 +396,7 @@ class PlanCard(QFrame):
 
         head = QHBoxLayout()
         head.setSpacing(7)
-        title = QLabel("工具调用计划")
+        title = QLabel(title_text or "工具调用计划")
         title.setObjectName("planTitle")
         head.addWidget(title)
         src = "大模型规划" if source in ("llm", "chat") else "规则规划"
@@ -444,7 +458,6 @@ class PlanCard(QFrame):
         info.setSpacing(1)
         name = _label(step.get("label") or step.get("tool") or "算子", "planName", True, self._avail)
         detail = _label(self._detail_text(step), "planDetail", True, self._avail)
-        detail.setVisible(bool(detail.text()))
         info.addWidget(name)
         info.addWidget(detail)
         hl.addLayout(info, 1)
@@ -455,6 +468,11 @@ class PlanCard(QFrame):
         hl.addWidget(state, 0, Qt.AlignTop)
 
         self._vl.addWidget(row)
+        # 空的 detail 不占高度。注意必须挂在布局之后再 setVisible：
+        # 对还没有父控件的 QLabel 调 setVisible(True)，Qt 会把它当成顶层的
+        # 独立窗口显示出来，随即又被 addWidget 收回去——表现就是启动恢复聊天
+        # 记录时桌上冒出一串小窗口闪一下。
+        detail.setVisible(bool(detail.text()))
         item = {"dot": dot, "name": name, "detail": detail, "state": state,
                 "step": dict(step or {})}
         self._rows.append(item)
@@ -490,12 +508,16 @@ class PlanCard(QFrame):
             if msg:
                 item["detail"].setText(_soft_break(msg))
                 item["detail"].setVisible(True)
-        elif st == "error":
+        elif st == "error" or st == "failed":
             item["state"].setText("失败")
             msg = str(payload.get("message") or "").strip()
             if msg:
                 item["detail"].setText(_soft_break(msg))
                 item["detail"].setVisible(True)
+        elif st == "done":
+            item["state"].setText("完成")
+        elif st == "replanned":
+            item["state"].setText("已重规划")
         elif st == "warn":
             item["state"].setText(f"{el:.1f}s" if el else "完成")
         else:
@@ -504,12 +526,13 @@ class PlanCard(QFrame):
 
     def finish(self, failed: bool = False) -> None:
         if failed:
-            text = f"{sum(1 for r in self._rows if r['step'].get('status') == 'error')} 步失败"
+            text = f"{sum(1 for r in self._rows if r['step'].get('status') in ('error', 'failed'))} 步失败"
         else:
             skipped = sum(1 for r in self._rows
                           if r["step"].get("status") == "skipped")
             done = sum(1 for r in self._rows
-                       if r["step"].get("status") in ("ok", "warn", "error"))
+                       if r["step"].get("status") in ("ok", "warn", "error", "done",
+                                                       "failed"))
             text = f"{done}/{len(self._rows)} 完成"
             if skipped:
                 text += f" · {skipped} 跳过"
@@ -530,7 +553,7 @@ class PlanCard(QFrame):
     def _refresh_count(self) -> None:
         done = sum(1 for r in self._rows
                    if str(r["step"].get("status") or "") in
-                   ("ok", "warn", "error", "skipped", "cancelled"))
+                   ("ok", "warn", "error", "done", "failed", "skipped", "cancelled"))
         self._count.setText(f"{done}/{len(self._rows)} 完成")
 
     @staticmethod
@@ -560,6 +583,124 @@ def _restyle(*widgets) -> None:
         w.style().unpolish(w)
         w.style().polish(w)
         w.update()
+
+
+class ThinkingCard(QFrame):
+    """模型思考过程卡（推理模型的 ``reasoning_content``）。
+
+    以前这类内容只进「轨迹」页签，用户想知道模型为什么这么干还得切页签；
+    现在直接放在对话里：默认展开，太高的话内部滚动，不会把整屏撑满。
+    点标题那一行可以折叠/展开。
+    """
+
+    #: 展开时正文最高多少像素（超出走内部滚动）
+    MAX_H = 208
+
+    def __init__(self, text: str = "", avail: int = 300):
+        super().__init__()
+        self.setObjectName("thinkCard")
+        self._text = ""
+        self._expanded = True
+        self._avail = max(180, int(avail))
+        pol = self.sizePolicy()
+        pol.setHorizontalPolicy(QSizePolicy.Ignored)
+        self.setSizePolicy(pol)
+
+        vl = QVBoxLayout(self)
+        vl.setContentsMargins(12, 8, 12, 8)
+        vl.setSpacing(6)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self._mark = QLabel("▾")
+        self._mark.setObjectName("thinkMark")
+        head.addWidget(self._mark)
+        title = QLabel("思考过程")
+        title.setObjectName("thinkTitle")
+        head.addWidget(title)
+        self._meta = QLabel("")
+        self._meta.setObjectName("thinkMeta")
+        head.addWidget(self._meta)
+        head.addStretch(1)
+        vl.addLayout(head)
+        self._head = head
+
+        self._scroll = QScrollArea()
+        self._scroll.setObjectName("thinkScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._body = QLabel("")
+        self._body.setObjectName("thinkBody")
+        self._body.setWordWrap(True)
+        self._body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._body.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._scroll.setWidget(self._body)
+        vl.addWidget(self._scroll)
+
+        for w in (self._mark, self._meta):
+            w.setCursor(Qt.PointingHandCursor)
+        self.set_text(text or "")
+
+    # ------------------------------------------------------------------ 内容
+    def set_text(self, text: str) -> None:
+        self._text = str(text or "").strip()
+        self._sync()
+
+    def append(self, text: str) -> None:
+        chunk = str(text or "").strip()
+        if not chunk:
+            return
+        if chunk in self._text:            # 同一段重复推送（重试/事件重放）
+            return
+        self._text = (self._text + "\n\n" + chunk) if self._text else chunk
+        self._sync()
+
+    def text(self) -> str:
+        return self._text
+
+    def _sync(self) -> None:
+        n = len(self._text)
+        self._meta.setText(f"{n} 字" if n else "")
+        self._mark.setText("▾" if self._expanded else "▸")
+        self._scroll.setVisible(bool(self._expanded and n))
+        self.fit_width(self._avail)
+        try:                               # 更新完高度再贴底，读者能立刻看到最新
+            self._scroll.verticalScrollBar().setValue(
+                self._scroll.verticalScrollBar().maximum())
+        except Exception:                  # noqa: BLE001
+            pass
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        self._sync()
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    # ------------------------------------------------------------------ 尺寸
+    def fit_width(self, avail: int) -> None:
+        """面板变宽变窄时重排：卡宽跟着走，正文按剩余宽度换行。"""
+        self._avail = max(180, int(avail))
+        w = self._avail
+        self.setFixedWidth(w)
+        inner = max(120, w - 24)
+        self._body.setText(self._text)
+        self._body.setFixedWidth(inner)
+        need = self._body.heightForWidth(inner)
+        if self._expanded:
+            self._scroll.setFixedHeight(max(24, min(self.MAX_H, need + 4)))
+        else:
+            self._scroll.setFixedHeight(24)
+
+    # ------------------------------------------------------------------ 交互
+    def mousePressEvent(self, e) -> None:
+        # 只有点标题那一行才折叠；点正文区域是想选中/滚动文字。
+        if e.button() == Qt.LeftButton and e.position().y() < self._scroll.y():
+            self.toggle()
+            return
+        super().mousePressEvent(e)
 
 
 class _ClarifyOption(QFrame):
@@ -778,8 +919,129 @@ class ClarifyCard(QFrame):
                      note or "上次会话没有完成这一问，可以重新描述需求。")
 
 
+class _HeadIcon(QPushButton):
+    """对话头部那个 26×26 的「收起面板」图标钮：自绘悬停底色 + 图标换色。
+
+    QSS 的 :hover 在无边框窗口里要靠 WA_UnderMouse 才生效，这里自己画更稳，
+    行为也更好测（悬停底色 `#f2efe6`、按下 `#e9e3d3`、图标 `#6f6c64 → #1f1e1d`）。
+    「清空对话」是文字药丸（#chatPill），不走这个类 —— 图标只留给方向性的按钮。
+    """
+
+    def __init__(self, make_icon, tooltip: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("chatIcon")
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self._hover = False
+        self._icon_off = make_icon(15, "#6f6c64")
+        self._icon_hot = make_icon(15, "#1f1e1d")
+
+    def enterEvent(self, e):   # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):   # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def paintEvent(self, _e):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        down = self.isDown()
+        if self._hover or down:
+            bg, edge = ("#e9e3d3", "#d2ccbb") if down else ("#f2efe6", "#ddd8ca")
+            p.setPen(QPen(QColor(edge), 1))
+            p.setBrush(QColor(bg))
+            p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1),
+                              7, 7)
+        icon = self._icon_hot if (self._hover or down) else self._icon_off
+        icon.paint(p, QRect(0, 0, self.width(), self.height()), Qt.AlignCenter)
+
+
+class _InputResizeHandle(QFrame):
+    """输入框上方的横向把手：上下拖动改输入框高度，双击恢复默认。
+
+    长指令（多行 SQL、一串参数）在 38px 的单行框里滚来滚去看不全，
+    所以给输入区一条可拖的边 —— 和左右两栏的竖把手同一套手感：
+    按住上下拖实时改高度，松手记住，双击回默认。
+    """
+
+    MIN_H = 38
+    MAX_H = 320
+    DEFAULT_H = 38
+
+    def __init__(self, on_height=None, get_height=None, on_commit=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("vResizeHandle")
+        self.setFixedHeight(7)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("拖动调整输入框高度 · 双击恢复默认")
+        self._on_height = on_height
+        self._get_height = get_height
+        self._on_commit = on_commit
+        self._press_y = 0.0
+        self._press_h = self.DEFAULT_H
+        self._dragging = False
+
+    def _current_h(self) -> int:
+        if callable(self._get_height):
+            try:
+                return int(self._get_height())
+            except Exception:                 # noqa: BLE001
+                pass
+        return self._press_h
+
+    def _apply(self, h: float) -> None:
+        h = max(self.MIN_H, min(self.MAX_H, int(h)))
+        if self._on_height is not None:
+            self._on_height(h)
+
+    def mousePressEvent(self, e):  # noqa: N802
+        if e.button() == Qt.LeftButton:
+            self._press_y = e.globalPosition().y()
+            self._press_h = self._current_h()
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        if self._dragging and e.buttons() & Qt.LeftButton:
+            # 往上拖 = 输入框变高
+            delta = self._press_y - e.globalPosition().y()
+            self._apply(self._press_h + delta)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._dragging:
+            self._dragging = False
+            self.setCursor(Qt.SizeVerCursor)
+            if callable(self._on_commit):
+                self._on_commit()          # 松手才落盘，别边拖边写设置文件
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):  # noqa: N802
+        if e.button() == Qt.LeftButton:
+            self._apply(self.DEFAULT_H)
+            if callable(self._on_commit):
+                self._on_commit()
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
+
+
 class ChatPanel(QWidget):
     sent = Signal(str)
+    #: 用户拖动了输入框高度（主窗口拿去写本地设置）
+    input_resized = Signal(int)
 
     def __init__(self, win):
         super().__init__()
@@ -793,6 +1055,12 @@ class ChatPanel(QWidget):
         self._mention_at = -1
         #: 当前正等用户回答的问题卡（同一时间只允许一张可点）
         self._clarify_card: ClarifyCard | None = None
+        #: 拖拽改宽期间为 True：只重排视口附近的气泡，松手再全量补一次
+        self._drag_resizing = False
+        self._reflow_timer = None
+        self._full_timer = None
+        #: 气泡帧缓存：每次重排都 findChildren 一遍太慢（几百个控件），建的时候记下来
+        self._bubble_frames: list = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -807,11 +1075,13 @@ class ChatPanel(QWidget):
         avatar.setFixedSize(22, 22)
         avatar.setAlignment(Qt.AlignCenter)
         avatar.setStyleSheet("color:#d97757;font-size:15px;")
+        self.avatar = avatar
         hl.addWidget(avatar)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         t1 = QLabel("空间分析助手")
         t1.setStyleSheet("font-size:13px;font-weight:500;")
+        self.title_label = t1
         self.planner_label = QLabel("规则引擎 · 离线可用")
         self.planner_label.setObjectName("muted")
         titles.addWidget(t1)
@@ -827,21 +1097,16 @@ class ChatPanel(QWidget):
             lambda _=False: getattr(getattr(self._win, "task_notice", None),
                                     "refresh", lambda: None)())
         hl.addWidget(self.task_pill)
-        self.pane_btn = QPushButton()
-        self.pane_btn.setObjectName("icon")
-        self.pane_btn.setFixedSize(26, 26)
-        self.pane_btn.setIcon(panel_icon())
-        self.pane_btn.setIconSize(QSize(15, 15))
-        self.pane_btn.setToolTip("显示 / 隐藏左侧工作区")
-        self.pane_btn.setCursor(Qt.PointingHandCursor)
-        self.pane_btn.clicked.connect(
-            lambda _=False: getattr(self._win, "toggle_left_panel", lambda: None)())
-        hl.addWidget(self.pane_btn)
-        self.clear_btn = QPushButton("⟲")
-        self.clear_btn.setObjectName("icon")
-        self.clear_btn.setFixedSize(26, 26)
-        self.clear_btn.setToolTip("清空图层与对话")
-        hl.addWidget(self.clear_btn)
+        # 清空对话：和「收起 ▾」「图例」同一族的暖白小药丸（#panelToggle 的配色），
+        # 不用垃圾桶图标 —— 这个界面里所有"动手"的入口都是文字药丸，
+        # 图标只留给方向性的（» 收起）。点下去文字转陶土色，提示这条是清理动作。
+        self.clear_btn = QPushButton("清空对话")
+        self.clear_btn.setObjectName("chatPill")
+        self.clear_btn.setFixedHeight(22)
+        self.clear_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_btn.setToolTip("清空这轮对话（图层保留，原始数据不动）")
+        hl.addWidget(self.clear_btn, 0, Qt.AlignVCenter)
+        self.head = head
         root.addWidget(head)
 
         self.tabs = QTabBar()
@@ -930,6 +1195,13 @@ class ChatPanel(QWidget):
         self.tool_activity.hide()
         fl.addWidget(self.tool_activity)
 
+        # 输入框上方的横向把手：上下拖动改输入框高度（双击回 38px）
+        self.input_handle = _InputResizeHandle(
+            on_height=self._on_input_dragged,
+            get_height=lambda: self.input.height(),
+            on_commit=self._commit_input_height)
+        fl.addWidget(self.input_handle)
+
         composer = QFrame()
         composer.setObjectName("composer")
         box = QVBoxLayout(composer)
@@ -952,6 +1224,14 @@ class ChatPanel(QWidget):
         self.model_btn.setToolTip("当前规划模型 / 打开模型设置")
         self.model_btn.clicked.connect(self._open_model_menu)
         bottom.addStretch(1)
+        # 不再让用户手动选工作模式：由 Agent 按任务复杂度自动路由。
+        # 这里只显示自动模式的当前状态，实际选择在 Platform.route_mode / 运行结果里。
+        self.mode_badge = QLabel("自动 · 按任务复杂度")
+        self.mode_badge.setObjectName("modeAuto")
+        self.mode_badge.setToolTip(
+            "Agent 根据任务的阶段数、动作数和不确定性，自动选择"
+            "工作流 / 长规划 / 循环推理。无需手动切换。")
+        bottom.addWidget(self.mode_badge)
         bottom.addWidget(self.model_btn)
         self.send_btn = QPushButton()
         self.send_btn.setObjectName("send")
@@ -970,11 +1250,33 @@ class ChatPanel(QWidget):
         self.stats.setAlignment(Qt.AlignRight)
         fl.addWidget(self.stats)
 
-        hint = QLabel("Enter 发送 · Shift+Enter 换行 · 原始数据只读，有产出才建新图层")
+        hint = QLabel("Enter 发送 · Shift+Enter 换行 · 源文件只读；修复/计算就地改，可撤销")
         hint.setObjectName("tiny")
         fl.addWidget(hint)
         root.addWidget(foot)
         self._refresh_model_button()
+
+    def compact_head(self) -> None:
+        """多标签页模式：标题挪到标签条上了，头部只留模型状态和右侧按钮。"""
+        self.avatar.hide()
+        self.title_label.hide()
+        self.head.layout().setContentsMargins(10, 2, 8, 4)
+
+    # ------------------------------------------------------- 输入框高度（可拖）
+    def input_height(self) -> int:
+        return int(self.input.height())
+
+    def set_input_height(self, height: int) -> None:
+        """把输入框设为指定高度（夹在把手允许的范围内）。"""
+        h = max(_InputResizeHandle.MIN_H, min(_InputResizeHandle.MAX_H, int(height)))
+        self.input.setFixedHeight(h)
+
+    def _on_input_dragged(self, height: int) -> None:
+        self.set_input_height(height)
+
+    def _commit_input_height(self) -> None:
+        """拖动结束才通知主窗口落盘（边拖边写设置文件太浪费）。"""
+        self.input_resized.emit(self.input_height())
 
     # ------------------------------------------------------------------ 事件
     def eventFilter(self, obj, event):  # noqa: N802
@@ -1134,6 +1436,53 @@ class ChatPanel(QWidget):
         self.planner_label.style().unpolish(self.planner_label)
         self.planner_label.style().polish(self.planner_label)
 
+    # ---------------------------------------------------------------- 智能体模式
+    def current_mode(self) -> str:
+        """兼容旧调用：界面不再手动选模式，一律交给自动路由。"""
+        return "auto"
+
+    def set_mode(self, mode: str) -> None:
+        """兼容旧代码/旧配置。
+
+        不再改变实际执行模式；只把上一轮手动保存的值显示在提示里，
+        方便排查历史配置，真正的路由由 Platform 根据任务决定。
+        """
+        labels = {"workflow": "工作流", "long_plan": "长规划", "loop": "循环推理"}
+        if str(mode or "") in labels:
+            self.show_mode(str(mode), "旧配置中的手动模式已停用，当前按自动路由")
+        else:
+            self.reset_mode()
+
+    def reset_mode(self) -> None:
+        if not hasattr(self, "mode_badge"):
+            return
+        self.mode_badge.setText("自动 · 按任务复杂度")
+        self.mode_badge.setToolTip(
+            "Agent 根据任务的阶段数、动作数和不确定性，自动选择"
+            "工作流 / 长规划 / 循环推理。无需手动切换。")
+
+    def set_mode_pending(self) -> None:
+        if not hasattr(self, "mode_badge"):
+            return
+        self.mode_badge.setText("自动 · 正在判断…")
+        self.mode_badge.setToolTip("正在按任务复杂度选择工作流 / 长规划 / 循环推理…")
+
+    def show_mode(self, mode: str, reason: str = "") -> None:
+        """显示本轮自动选中的实际模式，不提供手动切换。"""
+        if not hasattr(self, "mode_badge"):
+            return
+        labels = {"workflow": "工作流", "long_plan": "长规划", "loop": "循环推理"}
+        label = labels.get(str(mode or ""), "")
+        if not label:
+            self.reset_mode()
+            return
+        self.mode_badge.setText(f"自动 · 本轮：{label}")
+        tip = f"本轮由 Agent 自动选择「{label}」模式"
+        if reason:
+            tip += f"\n{reason}"
+        tip += "\n无需手动切换。"
+        self.mode_badge.setToolTip(tip)
+
     # ---------------------------------------------------------------- Harness 顶栏
     def _refresh_model_button(self) -> None:
         try:
@@ -1222,6 +1571,7 @@ class ChatPanel(QWidget):
             w = it.widget()
             if w:
                 w.deleteLater()
+        self._bubble_frames.clear()
         try:
             self.trace_view.clear()
             self.set_tool_activity("", False)
@@ -1232,8 +1582,9 @@ class ChatPanel(QWidget):
         stick = self._stick
         self.msg_layout.insertWidget(self.msg_layout.count() - 1, w)
         from PySide6.QtCore import QTimer
-        # 控件进树、样式 polish 过之后再排一次：建的时候量到的字体会偏小
-        QTimer.singleShot(0, self._reflow)
+        # 控件进树、样式 polish 过之后再排一次：建的时候量到的字体会偏小。
+        # 只排这一条 —— 全量重排几百个气泡要 20~30ms，消息一来就卡一下。
+        QTimer.singleShot(0, lambda row=w: self._fit_row(row))
         if stick:
             self._pin_bottom()
         # 布局真正稳定通常在几十毫秒之后（长文本、表格、步骤卡片都会继续长高），
@@ -1244,6 +1595,8 @@ class ChatPanel(QWidget):
         """用户滚动 → 判断是否还贴着底（留 4px 容差，避免亚像素抖动判成「离开底部」）。"""
         bar = self.scroll.verticalScrollBar()
         self._stick = v >= bar.maximum() - 4
+        # 拖动改宽时只排了视口附近的气泡；滚到新位置要把刚露头的补排上
+        self._schedule_reflow()
 
     def _on_range_changed(self, _lo: int, hi: int) -> None:
         if self._stick:
@@ -1270,6 +1623,7 @@ class ChatPanel(QWidget):
         frame._label = lb                        # type: ignore[attr-defined]
         lay.addWidget(lb)
         self._fit(frame)
+        self._bubble_frames.append(frame)
         return frame
 
     def _avail(self) -> int:
@@ -1298,19 +1652,109 @@ class ChatPanel(QWidget):
         # 长串一换行，第二行就会被 1 行高的壳子裁掉（「…（92,455 要素）」只剩「要」）。
         lb.setFixedHeight(max(16, lb.heightForWidth(w)))
 
-    def _reflow(self) -> None:
+    def _reflow(self, all_frames: bool = True) -> None:
+        """按当前面板宽度重排气泡。
+
+        对话长的时候这里有几百个气泡，每个都要用 fontMetrics 量一遍换行宽度
+        （实测 300 个气泡一次约 29ms）。拖动面板宽度时每个鼠标事件都会触发一次
+        resize，全量重排就直接把拖动拖卡了 —— 所以拖拽期间只排视口上下各留一屏
+        范围内的气泡（通常 5~10 个，1~2ms），松手或真正停顿时再全量补一次。
+        """
         if not hasattr(self, "msgs"):
             return
-        for f in self.msgs.findChildren(QFrame):
-            if getattr(f, "_kind", None) in ("user", "agent"):
+        if getattr(self, "_reflowing", False):
+            return
+        self._reflowing = True
+        try:
+            frames = []
+            for f in list(self._bubble_frames):
+                try:
+                    if f.parent() is None:          # 已被 deleteLater 回收
+                        self._bubble_frames.remove(f)
+                        continue
+                except RuntimeError:
+                    self._bubble_frames.remove(f)
+                    continue
+                frames.append(f)
+            if not all_frames:
+                frames = [f for f in frames if self._near_viewport(f)]
+            for f in frames:
                 self._fit(f)
-        avail = max(200, self._avail() - 6)
-        for c in self.msgs.findChildren(ClarifyCard):
-            c.fit_width(avail)
+            avail = max(200, self._avail() - 6)
+            for c in self.msgs.findChildren(ClarifyCard):
+                c.fit_width(avail)
+            for c in self.msgs.findChildren(ThinkingCard):
+                c.fit_width(avail)
+        finally:
+            self._reflowing = False
+
+    def _fit_row(self, row) -> None:
+        """只排一条消息（新加进来的），不碰其它气泡。"""
+        if not hasattr(self, "msgs"):
+            return
+        self._reflowing = True
+        try:
+            for f in row.findChildren(QFrame):
+                if getattr(f, "_kind", None) in ("user", "agent"):
+                    self._fit(f)
+        finally:
+            self._reflowing = False
+
+    def _near_viewport(self, frame) -> bool:
+        """气泡是不是在（视口 ± 一屏）范围内 —— 判定用几何位置，不量文字。"""
+        try:
+            vp = self.scroll.viewport()
+            top = self.msgs.mapFrom(vp, QPoint(0, 0))
+            h = max(80, vp.height())
+            rect = QRect(top.x(), top.y() - h, vp.width(), h * 3)
+            return rect.intersects(frame.geometry())
+        except Exception:                     # noqa: BLE001
+            return True
+
+    def begin_drag_resize(self) -> None:
+        """开始拖拽改宽：暂停全量重排。"""
+        self._drag_resizing = True
+
+    def end_drag_resize(self) -> None:
+        """松手：全量补一次，把拖动期间没排到的气泡校正回来。"""
+        self._drag_resizing = False
+        if self._reflow_timer is not None:
+            self._reflow_timer.stop()
+        if self._full_timer is not None:
+            self._full_timer.stop()
+        self._reflow(all_frames=True)
+
+    def _schedule_reflow(self, delay: int = 24) -> None:
+        """把连续的 resize / 滚动事件合并成一次（delay 内的只跑最后一次）。
+
+        只排视口附近的气泡（1~3ms）；全量重排（几百个气泡要 20~30ms）留给
+        `_schedule_full_reflow`，等手停下来再做，拖动/缩窗都不会卡。
+        """
+        if not hasattr(self, "msgs"):
+            return
+        if getattr(self, "_reflowing", False):
+            return
+        if self._reflow_timer is None:
+            self._reflow_timer = QTimer(self)
+            self._reflow_timer.setSingleShot(True)
+            self._reflow_timer.timeout.connect(
+                lambda: self._reflow(all_frames=False))
+        self._reflow_timer.start(delay)
+
+    def _schedule_full_reflow(self, delay: int = 220) -> None:
+        """手停下来后补一次全量重排，保证视口外的气泡也对齐新宽度。"""
+        if not hasattr(self, "msgs"):
+            return
+        if self._full_timer is None:
+            self._full_timer = QTimer(self)
+            self._full_timer.setSingleShot(True)
+            self._full_timer.timeout.connect(lambda: self._reflow(all_frames=True))
+        self._full_timer.start(delay)
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
-        self._reflow()
+        self._schedule_reflow()
+        self._schedule_full_reflow()
 
     @staticmethod
     def _msg_row() -> QWidget:
@@ -1369,6 +1813,13 @@ class ChatPanel(QWidget):
         """追加执行计划卡（步骤状态由主窗口的流事件更新）。"""
         self.show_chat_tab()
         self._append(card)
+
+    def add_thinking(self, text: str = "") -> ThinkingCard:
+        """追加一张「思考过程」卡（推理模型的 reasoning_content）。"""
+        self.show_chat_tab()
+        card = ThinkingCard(text, max(200, self._avail() - 6))
+        self._append(card)
+        return card
 
     def add_clarify(self, question: str, options: list[str],
                    on_pick: Callable[[str], None]) -> ClarifyCard:

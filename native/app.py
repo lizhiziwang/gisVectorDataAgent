@@ -3,29 +3,36 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import inspect
+import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import traceback
 from pathlib import Path
 
 from PySide6.QtCore import (QEvent, QEventLoop, QObject, QPoint, QPointF, QRect, QRectF, QSize,
-                            Qt, QTimer, Signal)
+                            Qt, QTimer, QUrl, Signal)
 
-from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeySequence, QPainter, QPen,
-                           QShortcut)
-from PySide6.QtWidgets import (QApplication, QAbstractItemView, QCheckBox, QDialog, QFileDialog,
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics,
+                           QGuiApplication, QKeySequence,
+                           QPainter, QPen, QShortcut)
+from PySide6.QtWidgets import (QApplication, QAbstractButton, QAbstractItemView, QCheckBox,
+                               QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QFrame, QGridLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QProgressDialog, QScrollArea, QSizeGrip,
-                               QSizePolicy, QSplitter, QSplitterHandle, QTabWidget, QToolTip,
+                               QSizePolicy, QSplitter, QSplitterHandle, QStackedWidget,
+                               QTabBar, QTabWidget, QToolButton, QToolTip, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 from app import custom_ops, tool_prefs
 from app import db_conn as app_db
 from app.agent import Planner, run_agent, run_plan
+from app.chat_context import clarify_prompt, clean_history
 from app.config import explain, is_ready, load_cfg, save_cfg
 from app.engine import BACK_OPS, Layer, Store
 from app.gdb import is_gdb_path, read_gdb_layers
@@ -34,8 +41,9 @@ from app.io_utils import extract_zip, file_info, load_any, read_layer
 from app.raster import RASTER_EXTS, RasterError, is_raster_path, read_info
 from app.models import LayerRecord, Message, Part
 from app.memory import MemoryManager
-from app.mentions import (ambiguity_question, mentions_note, not_found_note,
-                          parse_mentions, resolve_mentions, strip_mentions)
+from app.mentions import (ambiguity_question, apply_choice, mentions_note,
+                          not_found_note, parse_mentions, resolve_mentions,
+                          strip_mentions)
 from app.runtime import (AgentRuntime, PRIORITY_CHAT, PRIORITY_EXPORT, PRIORITY_IMPORT,
                          PRIORITY_OPGEN, TaskScheduler, recover_interrupted_runs)
 from app.samples import ensure_samples
@@ -48,19 +56,21 @@ from .agent_settings import AgentSettingsDialog
 from .branding import app_icon, icon_pixmap, make_icon
 from .compare import MapCompareDialog, MapCompareWidget
 from .dbpanel import DbConnectionsPanel
-from .dialogs import (ImportDataDialog, ImportDialog, NewToolDialog, OnlineMapDialog,
-                      OperatorDialog, TableDialog)
+from .digitize import Digitizer
+from .dialogs import (ChoiceDialog, ImportDataDialog, ImportDialog, LayerPropertiesDialog,
+                      NewToolDialog, OperatorDialog, TableDialog)
 from .flow_design import FlowDesignDialog
 from .format import fmt_num
-from .icons import flow_icon
+from .icons import action_icon, flow_icon
 from .mapview import MapView
+from .terminal import TerminalPage
 from .style_dialog import LayerStyleDialog
 from .taskcenter import TaskNotice
 from .theme import COLORS, QSS
 from .widgets import ElideLabel
 from .workspace import WorkspacePanel
 from .pyramid import PyramidWorker, has_overviews, overview_factors
-from .stepconfirm import StepConfirmDialog, StepConfirmGate
+from .stepconfirm import ChoiceGate, StepConfirmDialog, StepConfirmGate
 
 FILE_FILTER = ("矢量与栅格 (*.zip *.shp *.geojson *.json *.gpkg *.kml *.gml *.csv *.tif *.tiff *.img *.vrt *.jp2 *.gdb);;"
                "矢量数据 (*.zip *.shp *.geojson *.json *.gpkg *.kml *.gml *.csv *.gdb);;"
@@ -71,6 +81,12 @@ FILE_FILTER = ("矢量与栅格 (*.zip *.shp *.geojson *.json *.gpkg *.kml *.gml
 #: 标准控件（QTextEdit / QLineEdit / QFileDialog…）的中文翻译器。
 #: 不装它，右键菜单会是 Qt 内置的英文 Undo / Redo / Cut / Copy / Paste。
 _QT_TRANSLATOR = None
+
+#: 图例：最多占多高（超出内部滚动）、多宽、单行图层名多宽（超出省略号，
+#: 完整名字放 tooltip）。图例是地图上的辅助信息，不能盖掉半个画面。
+LEGEND_MAX_H = 168
+LEGEND_MAX_W = 300
+LEGEND_NAME_W = 208
 
 
 def install_qt_translations(app=None) -> None:
@@ -571,6 +587,42 @@ class WindowButton(QPushButton):
             p.drawLine(QPointF(cx + 4.5, cy - 4.5), QPointF(cx - 4.5, cy + 4.5))
 
 
+class AssistantSwitch(QAbstractButton):
+    """顶栏助手图标开关。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("chatSwitch")
+        self.setCheckable(True)
+        self.setFixedSize(32, 32)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName("显示空间分析助手")
+        self.setToolTip("显示或隐藏右侧空间分析助手")
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self.underMouse():
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#f2efe6"))
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 7, 7)
+
+        color = QColor("#c96442" if self.isChecked() else "#9a968c")
+        painter.setPen(QPen(color, 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(QRectF(7, 9, 18, 15), 5, 5)
+        painter.drawLine(QPointF(16, 6), QPointF(16, 9))
+        painter.drawEllipse(QRectF(15, 4, 2, 2))
+        painter.drawLine(QPointF(7, 16), QPointF(5, 16))
+        painter.drawLine(QPointF(25, 16), QPointF(27, 16))
+        painter.setBrush(color)
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QRectF(11, 15, 2.5, 2.5))
+        painter.drawEllipse(QRectF(18.5, 15, 2.5, 2.5))
+        painter.setPen(QPen(color, 1.3, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(13, 21), QPointF(19, 21))
+
+
 class _TitleBar(QFrame):
     """无边框窗口的自绘标题栏：拖动 / 双击最大化。"""
 
@@ -725,28 +777,39 @@ def add_thick_frame(win) -> bool:
 
 
 class ResizeHandle(QFrame):
-    """右栏左边缘的拖拽把手：左右拖动即可改对话面板宽度。
+    """面板边缘的拖拽把手：横向拖动即可改那一栏的宽度。
 
     对话面板以前是写死 412px 的，窄屏上不够用、宽屏上又浪费地方。
     这里给它一条 6px 的把手，行为和常见 IDE 的分隔条一致：
     · 按住左键左右拖 → 实时改宽度；
     · 双击 → 恢复默认宽度；
     · 松手 → 把宽度记到本地设置里，下次打开还在。
+
+    左栏用的是同一个把手（`invert=True`）：把手贴在左栏右缘，所以往右拖
+    才是变宽，和贴右缘的对话面板方向相反。
     """
 
     MIN_W = 340
     MAX_W = 640
     DEFAULT_W = 412
 
-    def __init__(self, on_width=None, parent=None):
+    def __init__(self, on_width=None, parent=None, min_w=None, max_w=None,
+                 default_w=None, invert: bool = False, tip: str | None = None,
+                 on_begin=None, on_end=None):
         super().__init__(parent)
         self.setObjectName("resizeHandle")
         self.setFixedWidth(6)
         # SizeHorCursor：左右双箭头，正是「横向调宽」的语义
         # （Qt 6 里已经没有 SplitCursor 这个形状了）
         self.setCursor(Qt.SizeHorCursor)
-        self.setToolTip("拖动调整对话面板宽度 · 双击恢复默认")
+        self.min_w = int(min_w if min_w is not None else self.MIN_W)
+        self.max_w = int(max_w if max_w is not None else self.MAX_W)
+        self.default_w = int(default_w if default_w is not None else self.DEFAULT_W)
+        self.invert = bool(invert)
+        self.setToolTip(tip or "拖动调整对话面板宽度 · 双击恢复默认")
         self._on_width = on_width
+        self._on_begin = on_begin
+        self._on_end = on_end
         self._panel_ref = None
         self._press_x = 0
         self._press_w = 0
@@ -759,14 +822,18 @@ class ResizeHandle(QFrame):
             self._press_w = self._panel_width()
             self._dragging = True
             self.setCursor(Qt.ClosedHandCursor)
+            if self._on_begin:
+                self._on_begin()
             e.accept()
             return
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):  # noqa: N802
         if self._dragging and e.buttons() & Qt.LeftButton:
-            # 往左拖 = 面板变宽
-            delta = self._press_x - e.globalPosition().x()
+            # 贴右缘（对话面板）：往左拖 = 变宽；贴左栏右缘：往右拖 = 变宽
+            delta = e.globalPosition().x() - self._press_x
+            if not self.invert:
+                delta = -delta
             self._set_width(self._press_w + delta)
             e.accept()
             return
@@ -776,6 +843,8 @@ class ResizeHandle(QFrame):
         if self._dragging:
             self._dragging = False
             self.setCursor(Qt.SizeHorCursor)
+            if self._on_end:
+                self._on_end()
             if self._on_width:
                 self._on_width(self._panel_width())
             e.accept()
@@ -784,19 +853,19 @@ class ResizeHandle(QFrame):
 
     def mouseDoubleClickEvent(self, e):  # noqa: N802
         if e.button() == Qt.LeftButton:
-            self._set_width(self.DEFAULT_W)
+            self._set_width(self.default_w)
             if self._on_width:
-                self._on_width(self.DEFAULT_W)
+                self._on_width(self.default_w)
             e.accept()
             return
         super().mouseDoubleClickEvent(e)
 
     # ------------------------------------------------------------------ 宽度
     def _panel_width(self) -> int:
-        return self._panel_ref.width() if self._panel_ref is not None else self.DEFAULT_W
+        return self._panel_ref.width() if self._panel_ref is not None else self.default_w
 
     def _set_width(self, width: int) -> None:
-        w = max(self.MIN_W, min(self.MAX_W, int(width)))
+        w = max(self.min_w, min(self.max_w, int(width)))
         if self._panel_ref is not None:
             self._panel_ref.setFixedWidth(w)
 
@@ -868,6 +937,59 @@ class SideSplitter(QSplitter):
             self.on_reset()
 
 
+class _EmptyConvPage(QWidget):
+    """「＋」新建出来的空白标签页：让用户选新建对话还是新建终端。"""
+
+    pick_chat = Signal()
+    pick_terminal = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("emptyConvPage")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 22, 22, 22)
+        lay.setSpacing(0)
+        lay.addStretch(1)
+
+        mark = QLabel("✳")
+        mark.setAlignment(Qt.AlignCenter)
+        mark.setStyleSheet("color:#d97757;font-size:26px;")
+        lay.addWidget(mark)
+
+        title = QLabel("这个标签页还是空的")
+        title.setObjectName("emptyConvTitle")
+        title.setAlignment(Qt.AlignCenter)
+        lay.addWidget(title)
+
+        hint = QLabel("选一种用法开始：对话是给 Agent 下指令，终端是直接跑命令。\n"
+                      "两者共用同一批图层，只是互不打扰。")
+        hint.setObjectName("emptyConvHint")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        lay.addSpacing(14)
+        self.chat_btn = QPushButton("新建对话")
+        self.chat_btn.setObjectName("convChoice")
+        self.chat_btn.setCursor(Qt.PointingHandCursor)
+        self.chat_btn.setToolTip("开一份新对话：历史独立，图层共用")
+        self.chat_btn.clicked.connect(lambda _c=False: self.pick_chat.emit())
+        lay.addWidget(self.chat_btn, 0, Qt.AlignHCenter)
+
+        self.term_btn = QPushButton("新建终端")
+        self.term_btn.setObjectName("convChoice")
+        self.term_btn.setCursor(Qt.PointingHandCursor)
+        self.term_btn.setToolTip("开一条常驻 shell（PowerShell / cmd / Git Bash 可切）")
+        self.term_btn.clicked.connect(lambda _c=False: self.pick_terminal.emit())
+        lay.addWidget(self.term_btn, 0, Qt.AlignHCenter)
+
+        lay.addStretch(2)
+        for b in (self.chat_btn, self.term_btn):
+            b.setFixedWidth(220)
+            b.setFixedHeight(34)
+
+
 class MainWindow(QMainWindow):
     #: Agent 执行过程中的流事件： (run_uid, kind, payload)
     #: kind = "plan" / "step"；后台线程 emit，Qt 自动排队到主线程。
@@ -885,7 +1007,12 @@ class MainWindow(QMainWindow):
         install_qt_translations()
         self.agent_event.connect(self._on_agent_event)
         self._live_plans: dict[str, object] = {}
+        self._live_thinking: dict[str, object] = {}
         self._active_plan_uid = ""
+        #: run_uid → 出发的那个对话标签页（多标签时把流事件送回原处）
+        self._run_chats: dict[str, object] = {}
+        self._pending_history: list[dict] = []
+        self._milestone_uids: set[str] = set()
         self._tool_rerun_inflight = False
         self._pyramid_asked: set[str] = set()
         self._overview_workers: dict[str, PyramidWorker] = {}
@@ -901,6 +1028,14 @@ class MainWindow(QMainWindow):
 
         self.store = Store()
         self.planner = Planner(self.store)
+        # 空间智能体平台：配置 / 技能分层 / 知识库 / MCP / 安全 / 三种模式。
+        # 初始化只读，不写 data/（只读安装或沙箱里也能正常打开）。
+        self.platform = None
+        try:
+            from app.agent_platform import Platform
+            self.platform = Platform()
+        except Exception:
+            self.platform = None
         self.current_layer: str | None = None
         self.visible: dict[str, bool] = {}
         self.history: list[dict] = []
@@ -983,6 +1118,10 @@ class MainWindow(QMainWindow):
         self._pending_clarify: dict | None = None
         #: 用户对上一轮澄清的回答（带结构化上下文，供规划器使用）
         self._clarify_answer: dict | None = None
+        #: 同一个澄清问题问了几遍：(问题, 选项) → 次数。用来掐死「反复问同一问」的死循环
+        self._clarify_asked: dict[tuple, int] = {}
+        #: 上一轮自动路由的实际模式：短句澄清/承接时用来保持连贯
+        self._last_auto_mode: str = ""
         #: 工具库折叠状态：key = "矢量|整理" / "kind|栅格"。刷新工具库时保留。
         self._tool_collapsed: set[str] = set()
         # Agent 设置 →「工具」里停用的工具：启动先按磁盘配置恢复。
@@ -1028,10 +1167,7 @@ class MainWindow(QMainWindow):
             self.workspace.set_current(self.session_id)
         # 把 data/operators/ 里存过的自定义算子重新装回运行时
         try:
-            installed = custom_ops.install_all()
-            if installed:
-                self.chat.add_agent("已载入 " + str(len(installed)) + " 个自定义工具："
-                                    + "、".join(s["title"] for s in installed))
+            custom_ops.install_all()
         except Exception:
             pass
         # 上次退出时没跑完的任务 → 提示可重试（不自动重跑）
@@ -1122,6 +1258,28 @@ class MainWindow(QMainWindow):
             self._persist_state(force_cache=True)
         except Exception:
             pass
+        # 终端标签里是常驻的 shell 进程，关窗必须收掉，否则会留在后台
+        for page in list(getattr(self, "_conv_pages", [])):
+            if page.get("kind") == "terminal":
+                try:
+                    page["panel"].stop()
+                except Exception:                   # noqa: BLE001
+                    pass
+        try:
+            # 记住最后实际自动选中的模式；平台配置只在关窗时落一次盘，
+            # 不在每条消息后写文件。
+            if self.platform is not None:
+                try:
+                    ui = dict(self.platform.store.config.get("ui") or {})
+                    ui["last_mode"] = self._last_auto_mode or "auto"
+                    self.platform.store.config["ui"] = ui
+                except Exception:               # noqa: BLE001
+                    pass
+                if os.environ.get("GIS_AGENT_PERSIST", "1") != "0":
+                    self.platform.save()
+                self.platform.close()
+        except Exception:
+            pass
         for worker in list(self._overview_workers.values()):
             try:
                 worker.cancel()
@@ -1200,16 +1358,40 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         root.addWidget(self._build_topbar())
+        root.addWidget(self._build_actionbar())
+        edit_bar = QFrame()
+        edit_bar.setObjectName("digitizeBar")
+        root.addWidget(edit_bar)
 
         body = QWidget()
         bl = QHBoxLayout(body)
-        bl.setContentsMargins(10, 10, 10, 10)
-        bl.setSpacing(10)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(0)
         self.left_panel = self._build_left()
-        bl.addWidget(self.left_panel)
+        # 左栏 + 右缘把手装进一个零间距的容器：把手贴着面板边缘，拖它就改栏宽
+        left_holder = QWidget()
+        left_holder.setObjectName("leftArea")
+        lh = QHBoxLayout(left_holder)
+        lh.setContentsMargins(0, 0, 0, 0)
+        lh.setSpacing(0)
+        lh.addWidget(self.left_panel)
+        self.left_handle = ResizeHandle(
+            self._save_left_width, min_w=self.LEFT_MIN_W, max_w=self.LEFT_MAX_W,
+            default_w=self.LEFT_DEFAULT_W, invert=True,
+            tip="拖动调整左栏宽度 · 双击恢复默认")
+        self.left_handle.set_panel(self.left_panel)
+        lh.addWidget(self.left_handle)
+        bl.addWidget(left_holder)
         bl.addWidget(self._build_map(), 1)
         bl.addWidget(self._build_right())
         root.addWidget(body, 1)
+        self.digitizer = Digitizer(self, edit_bar)
+        edit_menu = QMenu(self.edit_button)
+        edit_menu.addAction("新建绘制图层…", lambda: self.digitizer.start(new=True))
+        self.edit_button.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.edit_button.customContextMenuRequested.connect(
+            lambda pos: edit_menu.exec(self.edit_button.mapToGlobal(pos)))
+        self.edit_button.setToolTip("绘制或编辑当前矢量图层 · 右键新建绘制图层")
 
         self._build_statusbar()
 
@@ -1217,7 +1399,7 @@ class MainWindow(QMainWindow):
     def _build_topbar(self) -> QWidget:
         bar = _TitleBar(self)
         bar.setObjectName("topbar")
-        bar.setFixedHeight(58)
+        bar.setFixedHeight(48)
         hl = QHBoxLayout(bar)
         hl.setContentsMargins(14, 0, 10, 0)
         hl.setSpacing(10)
@@ -1228,22 +1410,12 @@ class MainWindow(QMainWindow):
         logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         hl.addWidget(logo)
 
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        t1 = QLabel("GIS 矢量数据 Agent")
-        t1.setObjectName("brandTitle")
-        t1.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        t2 = QLabel("说一句话，完成空间分析")
-        t2.setObjectName("brandSub")
-        t2.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        titles.addWidget(t1)
-        titles.addWidget(t2)
-        hl.addLayout(titles)
+        title = QLabel("GIS 空间分析工作台")
+        title.setObjectName("brandTitle")
+        title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        hl.addWidget(title)
         hl.addStretch(1)
 
-        # 顶栏只留两个入口：「流程设计」搭可视化流程，「Agent 设置」里统管
-        # 模型 / 记忆 / 技能 / 工具 / 通用。
-        # 导入类按钮也都不在这里 —— 走左栏「拖入文件」区，标题栏越安静越好。
         self.btn_flow_design = QPushButton(flow_icon(15), " 流程设计")
         self.btn_flow_design.setObjectName("ghost")
         self.btn_flow_design.setToolTip(
@@ -1251,12 +1423,10 @@ class MainWindow(QMainWindow):
         self.btn_flow_design.clicked.connect(lambda: self.open_flow_design())
         hl.addWidget(self.btn_flow_design)
 
-        self.btn_agent_settings = QPushButton("⚙ Agent 设置")
-        self.btn_agent_settings.setObjectName("ghost")
-        self.btn_agent_settings.setToolTip(
-            "模型接口、记忆、技能、工具库、逐步确认，都在这个窗口里")
-        self.btn_agent_settings.clicked.connect(lambda: self.open_agent_settings())
-        hl.addWidget(self.btn_agent_settings)
+        self.chat_switch = AssistantSwitch()
+        self.chat_switch.setChecked(False)
+        self.chat_switch.toggled.connect(lambda checked: self.toggle_chat_panel(checked))
+        hl.addWidget(self.chat_switch)
 
         # 无边框窗口：最小化 / 最大化 / 关闭收进右侧的小控件组
         hl.addSpacing(6)
@@ -1291,6 +1461,58 @@ class MainWindow(QMainWindow):
         hl.addWidget(win_box)
         self._sync_window_buttons()
         return bar
+
+    def _build_actionbar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("actionBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(6, 1, 6, 1)
+        layout.setSpacing(1)
+        for label, icon_name, tip, action in (
+            ("添加数据", "add", "导入本地数据或在线地图", lambda: self.open_import_dialog()),
+            ("全图", "fit", "缩放至全部图层", lambda: self.map.fit_all()),
+            ("编辑要素", "edit", "绘制或编辑当前矢量图层", lambda: self.digitizer.toggle()),
+            ("撤销", "undo", "撤销上一步操作", self.undo),
+            ("重做", "redo", "重做上一步操作", self.redo),
+            ("工具箱", "tools", "打开左侧工具箱", self._focus_tool_tree),
+            ("连接数据库", "database", "打开数据库连接", self._focus_database),
+            ("设置", "settings", "模型接口、工具库与地图渲染设置",
+             lambda: self.open_agent_settings()),
+        ):
+            button = QToolButton()
+            button.setText(label)
+            button.setIcon(action_icon(icon_name, 18))
+            button.setIconSize(QSize(18, 18))
+            button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            button.setMinimumWidth(42)
+            button.setFixedHeight(36)
+            button.setObjectName("actionButton")
+            button.setToolTip(tip)
+            if icon_name == "edit":
+                self.edit_button = button
+                button.setCheckable(True)
+            elif icon_name == "settings":
+                self.btn_agent_settings = button
+            button.clicked.connect(action)
+            layout.addWidget(button)
+            if icon_name in ("add", "fit", "redo", "database"):
+                separator = QFrame()
+                separator.setObjectName("actionSeparator")
+                separator.setFixedSize(1, 20)
+                layout.addSpacing(2)
+                layout.addWidget(separator, 0, Qt.AlignVCenter)
+                layout.addSpacing(2)
+        layout.addStretch(1)
+        return bar
+
+    def _focus_tool_tree(self) -> None:
+        self.data_tabs.setCurrentIndex(0)
+        self.toggle_data_panel(True)
+        self.tool_search.setFocus()
+
+    def _focus_database(self) -> None:
+        self.data_tabs.setCurrentIndex(1)
+        self.toggle_data_panel(True)
 
     def toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -1357,10 +1579,34 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(event_type, message)
 
     # ---------------------------------------------------------------- 左栏
+    LEFT_DEFAULT_W = 272
+    LEFT_MIN_W = 232
+    LEFT_MAX_W = 520
+
+    def _left_width(self) -> int:
+        """左栏宽度：从本地设置读，夹在合理范围内（默认 272）。"""
+        try:
+            w = int(load_cfg().get("left_panel_width") or 0)
+        except Exception:
+            w = 0
+        if w <= 0:
+            w = self.LEFT_DEFAULT_W
+        return max(self.LEFT_MIN_W, min(self.LEFT_MAX_W, w))
+
+    def _save_left_width(self, width: int) -> None:
+        """记住左栏宽度，下次打开还是这个宽度。"""
+        try:
+            cfg = load_cfg()
+            cfg["left_panel_width"] = int(width)
+            save_cfg(cfg)
+        except Exception:
+            pass
+        self._sync_min_window_width()
+
     def _build_left(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("panel")
-        panel.setFixedWidth(272)
+        panel.setFixedWidth(self._left_width())
         vl = QVBoxLayout(panel)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(0)
@@ -1379,43 +1625,13 @@ class MainWindow(QMainWindow):
         lv.setContentsMargins(0, 0, 0, 0)
         lv.setSpacing(0)
 
-        head = QHBoxLayout()
-        head.setContentsMargins(14, 8, 12, 4)
-        title = QLabel("数据图层")
-        title.setObjectName("panelTitle")
-        head.addWidget(title)
-        self.count_badge = QLabel("0")
-        self.count_badge.setObjectName("badge")
-        head.addWidget(self.count_badge)
-        head.addStretch(1)
-        lv.addLayout(head)
-
-        dz = QFrame()
-        dz.setObjectName("dropzone")
-        dz.setFixedHeight(76)
-        dz.setCursor(Qt.PointingHandCursor)
-        dzl = QVBoxLayout(dz)
-        dzl.setContentsMargins(8, 8, 8, 8)
-        dzl.setSpacing(1)
-        d1 = QLabel("↑")
-        d1.setAlignment(Qt.AlignCenter)
-        d1.setStyleSheet("font-size:14px;color:#c0b9a7;")
-        d2 = QLabel("拖入文件 / .gdb 文件夹，或点击导入")
-        d2.setAlignment(Qt.AlignCenter)
-        d2.setStyleSheet("font-size:11px;color:#43413c;font-weight:600;")
-        d3 = QLabel("shp · GeoJSON · GPKG · GDB · CSV · TIF")
-        d3.setAlignment(Qt.AlignCenter)
-        d3.setObjectName("tiny")
-        for w in (d1, d2, d3):
-            # 点击文本也要落到 dropzone 的 mousePressEvent，否则只有边缘能点开导入弹窗
-            w.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            dzl.addWidget(w)
-        dz.mousePressEvent = lambda e: self.open_import_dialog()  # type: ignore[assignment]
-        wrap = QWidget()
-        wl = QVBoxLayout(wrap)
-        wl.setContentsMargins(10, 0, 10, 7)
-        wl.addWidget(dz)
-        lv.addWidget(wrap)
+        add_data = QPushButton("＋ 添加数据")
+        add_data.setObjectName("addData")
+        add_data.setCursor(Qt.PointingHandCursor)
+        add_data.setToolTip("导入文件或 .gdb 文件夹")
+        add_data.clicked.connect(lambda: self.open_import_dialog())
+        self.side_tabs.setCornerWidget(add_data, Qt.TopRightCorner)
+        self.side_tabs.currentChanged.connect(lambda index: add_data.setVisible(index == 0))
 
         self.layer_list = LayerListWidget()
         self.layer_list.setObjectName("layerList")
@@ -1461,7 +1677,7 @@ class MainWindow(QMainWindow):
 
         head2 = QHBoxLayout()
         head2.setContentsMargins(14, 10, 12, 6)
-        t2 = QLabel("工具库")
+        t2 = QLabel("分析工具")
         t2.setObjectName("panelTitle")
         head2.addWidget(t2)
         self.tool_badge = QLabel("0")
@@ -1476,18 +1692,24 @@ class MainWindow(QMainWindow):
         head2.addWidget(self.new_op_btn)
         tp.addLayout(head2)
 
-        self.tool_scroll = QScrollArea()
-        self.tool_scroll.setWidgetResizable(True)
-        # 可以拖到只剩两三行（再小就没法选了），但不能塌成一条线
-        self.tool_scroll.setMinimumHeight(120)
-        self.tool_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.tool_host = QWidget()
-        self.tool_box = QVBoxLayout(self.tool_host)
-        self.tool_box.setContentsMargins(12, 0, 12, 10)
-        self.tool_box.setSpacing(6)
-        self.tool_box.setAlignment(Qt.AlignTop)
-        self.tool_scroll.setWidget(self.tool_host)
-        tp.addWidget(self.tool_scroll, 1)
+        self.tool_search = QLineEdit()
+        self.tool_search.setObjectName("dbFilter")
+        self.tool_search.setPlaceholderText("搜索工具名称或分类…")
+        self.tool_search.setAccessibleName("搜索工具")
+        self.tool_search.setClearButtonEnabled(True)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(12, 0, 12, 6)
+        search_row.addWidget(self.tool_search)
+        tp.addLayout(search_row)
+        self.tool_search.textChanged.connect(self._refresh_tools)
+
+        self.tool_tree = QTreeWidget()
+        self.tool_tree.setObjectName("toolTree")
+        self.tool_tree.setHeaderHidden(True)
+        self.tool_tree.setIndentation(16)
+        self.tool_tree.setToolTip("双击工具，填写参数后直接运行")
+        self.tool_tree.itemDoubleClicked.connect(self._open_tool_tree_item)
+        tp.addWidget(self.tool_tree, 1)
 
         self.data_tabs.addTab(tools_pane, "工具库")
 
@@ -1497,7 +1719,29 @@ class MainWindow(QMainWindow):
             parent=self)
         self.db_panel.layer_ready.connect(self._add_db_layer)
         self.data_tabs.addTab(self.db_panel, "数据库")
+        self.data_tabs.tabBarClicked.connect(
+            lambda index: self.toggle_data_panel(True) if index >= 0 and self.data_collapsed else None)
         self.data_tabs.currentChanged.connect(self._on_data_tab_changed)
+        # 页签右侧的显隐按钮：把「工具库 / 数据库」整块收起到只剩页签那一行，
+        # 腾出来的高度全给上面的图层列表；再点一次恢复原来的高度。
+        self.data_collapsed = False
+        self._data_prev_size = 0        # 收起前的高度；0 = 还没收过
+        self.data_btn = QPushButton("收起 ▾")
+        self.data_btn.setObjectName("panelToggle")
+        self.data_btn.setCursor(Qt.PointingHandCursor)
+        self.data_btn.setFixedHeight(20)
+        self.data_btn.setMinimumWidth(58)
+        self.data_btn.setToolTip("收起「工具库 / 数据库」，把高度让给图层列表")
+        self.data_btn.clicked.connect(lambda: self.toggle_data_panel())
+        # 角落控件会顶到面板右边缘（竖线和右边的字都被切掉），套一层留出 8px 边距，
+        # 同时把按钮垂直居中到页签那一行 —— 直接塞 18px 高的按钮会比页签低一截。
+        corner = QWidget()
+        corner.setObjectName("panelToggleHost")
+        hl_corner = QHBoxLayout(corner)
+        hl_corner.setContentsMargins(0, 0, 8, 0)
+        hl_corner.setSpacing(0)
+        hl_corner.addWidget(self.data_btn, 0, Qt.AlignVCenter)
+        self.data_tabs.setCornerWidget(corner, Qt.TopRightCorner)
 
         self.side_split.addWidget(self.data_tabs)
         self.side_split.splitterMoved.connect(self._on_sidebar_split_moved)
@@ -1520,6 +1764,7 @@ class MainWindow(QMainWindow):
         grid.setContentsMargins(0, 0, 0, 0)
 
         self.map = MapView()
+        self.map.enable_import_prompt(self.open_import_dialog)
         self.map.visible = self.visible
         self.map.picked.connect(self._on_pick)
         self.map.viewChanged.connect(self._on_view)
@@ -1552,7 +1797,7 @@ class MainWindow(QMainWindow):
             b.setToolTip(tip)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(fn)
-            zl.addWidget(b)
+            zl.addWidget(b, 0, Qt.AlignRight)
         self.compare_btn = QPushButton("◫")
         self.compare_btn.setObjectName("mapCtrl")
         self.compare_btn.setFixedSize(30, 30)
@@ -1560,15 +1805,47 @@ class MainWindow(QMainWindow):
         self.compare_btn.setToolTip("地图对比")
         self.compare_btn.setCursor(Qt.PointingHandCursor)
         self.compare_btn.clicked.connect(self.toggle_map_compare)
-        zl.addWidget(self.compare_btn)
+        zl.addWidget(self.compare_btn, 0, Qt.AlignRight)
         zl.addStretch(1)
         grid.addWidget(zoom, 0, 0, Qt.AlignTop | Qt.AlignRight)
 
         self.legend = QFrame()
         self.legend.setObjectName("legendBox")
-        self.legend_layout = QVBoxLayout(self.legend)
-        self.legend_layout.setContentsMargins(9, 6, 9, 6)
+        self.legend.setMaximumWidth(LEGEND_MAX_W)
+        self.legend_hidden = False        # 右上角按钮：整块图例隐藏
+        self.legend_collapsed = False     # 标题上的箭头：只收起图例条目
+        lv = QVBoxLayout(self.legend)
+        lv.setContentsMargins(9, 5, 7, 6)
+        lv.setSpacing(3)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(4)
+        self.legend_title = QLabel("图例")
+        self.legend_title.setObjectName("legendHead")
+        head.addWidget(self.legend_title)
+        head.addStretch(1)
+        self.legend_toggle = QPushButton("收起 ▾")
+        self.legend_toggle.setObjectName("legendToggle")
+        self.legend_toggle.setFixedHeight(18)
+        self.legend_toggle.setCursor(Qt.PointingHandCursor)
+        self.legend_toggle.setToolTip("只收起图例条目，标题留着")
+        self.legend_toggle.clicked.connect(self.toggle_legend_body)
+        head.addWidget(self.legend_toggle)
+        lv.addLayout(head)
+
+        self.legend_body = QWidget()
+        self.legend_layout = QVBoxLayout(self.legend_body)
+        self.legend_layout.setContentsMargins(0, 0, 0, 0)
         self.legend_layout.setSpacing(2)
+        self.legend_scroll = QScrollArea()
+        self.legend_scroll.setObjectName("legendScroll")
+        self.legend_scroll.setWidget(self.legend_body)
+        self.legend_scroll.setWidgetResizable(True)
+        self.legend_scroll.setFrameShape(QFrame.NoFrame)
+        self.legend_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.legend_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.legend_scroll.setMaximumHeight(LEGEND_MAX_H)
+        lv.addWidget(self.legend_scroll)
         self.legend.setVisible(False)
         lwrap = QWidget()
         ll = QVBoxLayout(lwrap)
@@ -1615,6 +1892,8 @@ class MainWindow(QMainWindow):
             self.compare_btn.setChecked(False)
             self._error("地图对比", str(e))
             return
+        if self.digitizer.layer is not None:
+            self.digitizer.stop()
         self.compare_btn.setChecked(True)
         self.compare_btn.setToolTip("退出地图对比")
         left_name = self.store.get(left_id).name
@@ -1652,11 +1931,38 @@ class MainWindow(QMainWindow):
             pass
         self._sync_min_window_width()
 
-    def _sync_min_window_width(self) -> None:
-        """窗口最小宽度要装得下左栏 + 地图 + 对话面板。"""
+    def _input_height(self) -> int:
+        """对话输入框高度：从本地设置读，夹在可拖范围内（默认 38）。"""
         try:
-            chat_w = self.chat_panel.width() if getattr(self, "chat_panel", None) else 412
-            need = 272 + 320 + chat_w + 60
+            h = int(load_cfg().get("chat_input_height") or 0)
+        except Exception:
+            h = 0
+        if h <= 0:
+            h = 38
+        return max(38, min(320, h))
+
+    def _save_input_height(self, height: int) -> None:
+        """记住输入框高度，下次打开还是这个高度。"""
+        try:
+            cfg = load_cfg()
+            cfg["chat_input_height"] = int(height)
+            save_cfg(cfg)
+        except Exception:
+            pass
+
+    def _sync_min_window_width(self) -> None:
+        """窗口最小宽度要装得下左栏 + 地图 + 对话面板（收起来时只剩窄条）。"""
+        try:
+            panel = getattr(self, "chat_panel", None)
+            if panel is not None and panel.isVisible():
+                chat_w = panel.width()
+            elif panel is not None:
+                chat_w = 40          # 收起状态：右缘窄条 + 内边距
+            else:
+                chat_w = 412
+            left = getattr(self, "left_panel", None)
+            left_w = left.width() if left is not None and left.width() > 0 else 272
+            need = left_w + 320 + chat_w + 60
             self.setMinimumSize(max(1080, need), 640)
         except Exception:
             pass
@@ -1674,9 +1980,81 @@ class MainWindow(QMainWindow):
             pass
         finally:
             self._split_restoring = False
+        # 上次收起了「工具库 / 数据库」的话，这里跟着收起
+        if getattr(self, "data_tabs", None) is not None:
+            try:
+                self.data_collapsed = True
+            except Exception:      # noqa: BLE001
+                self.data_collapsed = True
+            self._apply_data_collapsed()
+
+    def _apply_data_collapsed(self) -> None:
+        """按当前状态摆好左栏下半块：收起时只留页签那一行。"""
+        collapsed = bool(getattr(self, "data_collapsed", False))
+        bar = max(self.data_tabs.tabBar().sizeHint().height() + 2, 24)
+        if collapsed:
+            self.data_tabs.hide()
+            self.data_tabs.setMinimumHeight(bar)
+            self.data_tabs.setMaximumHeight(bar)
+        else:
+            self.data_tabs.setMinimumHeight(SideSplitter.MIN_BOTTOM)
+            self.data_tabs.setMaximumHeight(16777215)
+            self.data_tabs.show()      # QWIDGETSIZE_MAX
+        btn = getattr(self, "data_btn", None)
+        if btn is not None:
+            btn.setText("展开 ▸" if collapsed else "收起 ▾")
+            btn.setToolTip("展开「工具库 / 数据库」面板" if collapsed
+                           else "收起「工具库 / 数据库」，把高度让给图层列表")
+        split = getattr(self, "side_split", None)
+        if split is None or split.height() <= 1:
+            return                     # 还没布局：靠 setMinimum/MaximumHeight 就够了
+        total = max(split.height() - split.handleWidth(), 1)
+        if collapsed:
+            bottom = bar
+        else:
+            # 展开时只恢复「收起前/上次拖过」的高度；一个都没有就别动
+            # —— `_restore_sidebar_split` 刚摆好的默认比例不能被这里压成 MIN_BOTTOM。
+            saved = split.saved_sizes()
+            want = saved[1] if saved else int(getattr(self, "_data_prev_size", 0) or 0)
+            if want < SideSplitter.MIN_BOTTOM:
+                return
+            bottom = min(want, max(SideSplitter.MIN_BOTTOM,
+                                   total - SideSplitter.MIN_TOP))
+        was = getattr(self, "_split_restoring", False)
+        self._split_restoring = True
+        try:
+            split.setSizes([total - bottom, bottom])
+        finally:
+            self._split_restoring = was
+        timer = getattr(self, "_split_timer", None)
+        if timer is not None:
+            timer.stop()          # 程序摆位不算「用户拖动」，别触发后续写盘
+
+    def toggle_data_panel(self, show: bool | None = None) -> None:
+        """收起 / 展开左栏下半块（「工具库 / 数据库」）。
+
+        `show=True` 展开、`False` 收起，不传就取反。收起后只剩页签那一行，
+        按钮还在页签右侧，随时能点回来；状态写进本地设置，下次打开保持。
+        """
+        collapsed = (not bool(show)) if show is not None else (not self.data_collapsed)
+        if collapsed and not self.data_collapsed:
+            self._data_prev_size = max(self.data_tabs.height(),
+                                       SideSplitter.MIN_BOTTOM)
+        self.data_collapsed = collapsed
+        self._apply_data_collapsed()
+        try:
+            cfg = load_cfg()
+            cfg["data_panel_collapsed"] = bool(collapsed)
+            save_cfg(cfg)
+        except Exception:      # noqa: BLE001
+            pass
+        self.set_status("已收起「工具库 / 数据库」面板，点页签右侧的「展开 ▸」可以再打开。"
+                        if collapsed else "已展开「工具库 / 数据库」面板。")
 
     def _save_sidebar_split(self) -> None:
         """记住左栏上下的高度，下次打开还是这样。"""
+        if getattr(self, "data_collapsed", False):
+            return                 # 收起状态下的高度不算数，别覆盖用户原来的比例
         try:
             sizes = [int(x) for x in self.side_split.sizes()]
             if len(sizes) != 2 or min(sizes) <= 0:
@@ -1786,7 +2164,10 @@ class MainWindow(QMainWindow):
         hl.setSpacing(0)
 
         # 左边一条拖拽把手：左右拖动改对话面板宽度（双击回默认）
-        self.chat_handle = ResizeHandle(self._save_chat_width)
+        self.chat_handle = ResizeHandle(
+            self._save_chat_width,
+            on_begin=lambda: self.chat.begin_drag_resize(),
+            on_end=lambda: self.chat.end_drag_resize())
         hl.addWidget(self.chat_handle)
 
         panel = QFrame()
@@ -1798,12 +2179,230 @@ class MainWindow(QMainWindow):
 
         vl = QVBoxLayout(panel)
         vl.setContentsMargins(0, 0, 0, 0)
-        self.chat = ChatPanel(self)
-        self.chat.sent.connect(self.on_send)
-        self.chat.clear_btn.clicked.connect(self.clear_all)
-        vl.addWidget(self.chat, 1)
+        vl.setSpacing(0)
+
+        # ---- 标签条：一个标签 = 一份对话或一个终端，「＋」新建
+        top = QWidget()
+        top.setObjectName("convTabBar")
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(8, 5, 8, 0)
+        tl.setSpacing(4)
+        self.conv_tabs = QTabBar()
+        self.conv_tabs.setObjectName("convTabs")
+        self.conv_tabs.setExpanding(False)
+        self.conv_tabs.setDrawBase(False)
+        self.conv_tabs.setMovable(False)
+        self.conv_tabs.setElideMode(Qt.ElideRight)
+        self.conv_tabs.setUsesScrollButtons(True)
+        self.conv_tabs.setCursor(Qt.PointingHandCursor)
+        self.conv_tabs.currentChanged.connect(self._on_conv_tab_changed)
+        self.conv_tabs.tabCloseRequested.connect(self._close_conv_tab)
+        tl.addWidget(self.conv_tabs, 1)
+        self.tab_add = QPushButton("＋")
+        self.tab_add.setObjectName("tabAdd")
+        self.tab_add.setFixedSize(22, 20)
+        self.tab_add.setCursor(Qt.PointingHandCursor)
+        self.tab_add.setToolTip("新建标签页（对话或终端）")
+        self.tab_add.clicked.connect(self._new_conv_tab)
+        tl.addWidget(self.tab_add)
+
+        vl.addWidget(top)
+
+        self.conv_stack = QStackedWidget()
+        vl.addWidget(self.conv_stack, 1)
+
+        #: 和标签一一对应：{"kind": "chat"/"terminal"/"empty", "panel": 控件}
+        self._conv_pages: list[dict] = []
+        self._conv_seq = 1
+        self._term_seq = 0
+
+        chat = ChatPanel(self)
+        chat.compact_head()
+        chat._conv_history = list(getattr(self, "_pending_history", []) or [])
+        self._default_chat = chat
+        self._active_chat = chat
+        chat.sent.connect(self.on_send)
+        chat.clear_btn.clicked.connect(self.clear_chat)
+        # 输入框高度可拖：恢复上次的高度，拖动后写回设置
+        chat.set_input_height(self._input_height())
+        chat.input_resized.connect(self._save_input_height)
+        # 手动模式已停用：启动一律自动路由；last_mode 只保留作运行诊断。
+        chat.reset_mode()
+        self._add_conv_page(chat, "空间分析助手")
+        # 默认对话不给关：关掉它就没有「收系统消息」的地方了
+        self.conv_tabs.setTabButton(0, QTabBar.RightSide, None)
         self._sync_min_window_width()
+        # 上次是收起的就继续收起（不写盘，状态已经在了）
+        try:
+            if bool(load_cfg().get("chat_panel_hidden")):
+                self.toggle_chat_panel(False, save=False)
+        except Exception:      # noqa: BLE001
+            pass
         return holder
+
+    # ------------------------------------------------------- 右栏标签页 / 终端
+    @staticmethod
+    def _alive(w) -> bool:
+        try:
+            w.objectName()
+            return True
+        except RuntimeError:
+            return False
+
+    @property
+    def chat(self) -> "ChatPanel":
+        """当前该收消息的对话面板。
+
+        终端/空白标签页激活时也指向默认对话，免得系统提示没地方去。
+        """
+        panel = getattr(self, "_active_chat", None)
+        if panel is not None and self._alive(panel):
+            return panel
+        return self._default_chat
+
+    @property
+    def history(self) -> list:
+        """当前对话的模型历史：每个标签页各一份，不串味。"""
+        panel = self.chat
+        hist = getattr(panel, "_conv_history", None)
+        if hist is None:
+            hist = []
+            panel._conv_history = hist
+        return hist
+
+    @history.setter
+    def history(self, value) -> None:
+        panel = getattr(self, "_active_chat", None)
+        if panel is None or not self._alive(panel):
+            self._pending_history = list(value or [])
+        else:
+            panel._conv_history = list(value or [])
+
+    def _chat_for_uid(self, uid: str) -> "ChatPanel":
+        """流事件回到它出发的那个标签页（用户可能已经切走了）。"""
+        panel = self._run_chats.get(uid) if uid else None
+        if panel is not None and self._alive(panel):
+            return panel
+        return self.chat
+
+    def _add_conv_page(self, widget, title: str) -> int:
+        kind = ("chat" if isinstance(widget, ChatPanel)
+                else "terminal" if isinstance(widget, TerminalPage) else "empty")
+        self._conv_pages.append({"kind": kind, "panel": widget})
+        self.conv_stack.addWidget(widget)
+        idx = self.conv_tabs.addTab(title)
+        self._attach_close_button(idx)
+        self.conv_tabs.setCurrentIndex(idx)
+        self._on_conv_tab_changed(idx)
+        return idx
+
+    def _attach_close_button(self, idx: int) -> None:
+        """给非默认标签加一个小「×」（自绘，Qt 自带的在暖色主题下是个色块）。"""
+        if idx <= 0:
+            return
+        btn = QToolButton()
+        btn.setObjectName("tabClose")
+        btn.setText("×")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip("关闭这个标签页")
+        btn.setFixedSize(14, 14)
+        btn.clicked.connect(lambda _c=False, b=btn: self._close_tab_by_button(b))
+        self.conv_tabs.setTabButton(idx, QTabBar.RightSide, btn)
+
+    def _close_tab_by_button(self, btn) -> None:
+        for i in range(self.conv_tabs.count()):
+            if self.conv_tabs.tabButton(i, QTabBar.RightSide) is btn:
+                self._close_conv_tab(i)
+                return
+
+    def _replace_current_page(self, widget, title: str) -> None:
+        """把当前标签（通常是空白页）换成真正的对话/终端。"""
+        idx = self.conv_tabs.currentIndex()
+        if not (0 <= idx < len(self._conv_pages)):
+            return
+        old = self._conv_pages[idx]["panel"]
+        self.conv_stack.removeWidget(old)
+        old.deleteLater()
+        kind = ("chat" if isinstance(widget, ChatPanel)
+                else "terminal" if isinstance(widget, TerminalPage) else "empty")
+        self._conv_pages[idx] = {"kind": kind, "panel": widget}
+        self.conv_stack.insertWidget(idx, widget)
+        self.conv_tabs.setTabText(idx, title)
+        self.conv_tabs.setCurrentIndex(idx)
+        self.conv_stack.setCurrentWidget(widget)
+        self._on_conv_tab_changed(idx)
+
+    def _on_conv_tab_changed(self, idx: int) -> None:
+        if not (0 <= idx < len(self._conv_pages)):
+            return
+        page = self._conv_pages[idx]
+        self.conv_stack.setCurrentWidget(page["panel"])
+        if page["kind"] == "chat":
+            self._active_chat = page["panel"]
+            panel = page["panel"]
+            QTimer.singleShot(0, panel.input.setFocus)
+        else:
+            self._active_chat = self._default_chat
+        self._sync_min_window_width()
+
+    def _new_conv_tab(self) -> None:
+        """「＋」：先给一个空白页，让用户选新建对话还是新建终端。"""
+        page = _EmptyConvPage()
+        page.pick_chat.connect(lambda: self._new_conversation())
+        page.pick_terminal.connect(lambda: self._new_terminal())
+        idx = self._add_conv_page(page, "新标签页")
+        self.conv_tabs.setCurrentIndex(idx)
+
+    def _new_conversation(self) -> None:
+        chat = ChatPanel(self)
+        chat.compact_head()
+        chat._conv_history = []
+        chat.sent.connect(self.on_send)
+        chat.clear_btn.clicked.connect(self.clear_chat)
+        chat.set_input_height(self._input_height())
+        chat.input_resized.connect(self._save_input_height)
+        chat.reset_mode()
+        self._conv_seq += 1
+        self._replace_current_page(chat, f"对话 {self._conv_seq}")
+        self._active_chat = chat
+        chat.add_agent("新对话：和「空间分析助手」各聊各的，互不影响；图层是共用的。")
+
+    def _new_terminal(self) -> None:
+        term = TerminalPage()
+        self._term_seq += 1
+        title = "终端" if self._term_seq == 1 else f"终端 {self._term_seq}"
+        self._replace_current_page(term, title)
+        term.focus_input()
+
+    def _close_conv_tab(self, idx: int) -> None:
+        if idx == 0:
+            self.set_status("「空间分析助手」是默认对话，不能关")
+            return
+        if not (0 <= idx < len(self._conv_pages)):
+            return
+        page = self._conv_pages[idx]
+        panel = page["panel"]
+        if page["kind"] == "chat" and self._chat_busy(panel):
+            self.set_status("这个对话还有任务在跑，等它结束再关")
+            return
+        if page["kind"] == "terminal":
+            try:
+                panel.stop()
+            except Exception:               # noqa: BLE001
+                pass
+        self.conv_stack.removeWidget(panel)
+        panel.deleteLater()
+        self.conv_tabs.removeTab(idx)
+        self._conv_pages.pop(idx)
+        if getattr(self, "_active_chat", None) is panel:
+            self._active_chat = self._default_chat
+        self._on_conv_tab_changed(self.conv_tabs.currentIndex())
+
+    def _chat_busy(self, panel) -> bool:
+        for info in list(getattr(self, "_task_handlers", {}).values()):
+            if info.get("chat") is panel:
+                return True
+        return False
 
     # ---------------------------------------------------------------- 状态栏
     def _build_statusbar(self) -> None:
@@ -1921,6 +2520,7 @@ class MainWindow(QMainWindow):
         self.layer_list.blockSignals(False)
 
         self.map.set_layers(layers)
+        self.digitizer.sync_layer()
         if self.map_compare.active:
             self.map_compare.refresh_layers(layers, self.visible)
             if not self.map_compare.active:
@@ -1928,11 +2528,7 @@ class MainWindow(QMainWindow):
         if fit:
             self.map.fit_all()
         self._refresh_legend()
-        self.count_badge.setText(str(len(layers)))
-        try:
-            self.side_tabs.setTabText(0, f"图层 {len(layers)}" if layers else "图层")
-        except Exception:
-            pass
+        self.side_tabs.setTabText(0, f"图层 {len(layers)}" if layers else "图层")
         try:
             self.workspace.refresh()
         except Exception:
@@ -1952,27 +2548,77 @@ class MainWindow(QMainWindow):
                 it.widget().deleteLater()
         # 图例和图层列表保持同一个顺序（最上面 = 压在最上面），
         # 否则用户看到「面板第一层」和图例第一行对不上。
-        layers = list(reversed(list(self.store.layers.values())))
-        self.legend.setVisible(bool(layers))
+        # 关掉的图层不进图例：图例只说明「图上现在看得到什么」。
+        layers = [lay for lay in reversed(list(self.store.layers.values()))
+                  if self.visible.get(lay.id, True)]
+        self.legend_title.setText(f"图例 · {len(layers)}" if layers else "图例")
+        built: list[QLabel] = []
         for lay in layers:
             row = QWidget()
             hl = QHBoxLayout(row)
             hl.setContentsMargins(0, 0, 0, 0)
             hl.setSpacing(6)
             sw = QLabel()
-            sw.setFixedSize(9, 9)
-            alpha = "ff" if self.visible.get(lay.id, True) else "55"
             sw.setStyleSheet(f"background:{lay.color};border-radius:2px;")
             sw.setFixedSize(9, 9)
             hl.addWidget(sw)
-            name = QLabel(lay.name)
+            name = QLabel()
             name.setObjectName("legendRow")
-            if not self.visible.get(lay.id, True):
-                name.setStyleSheet("color:#b3c0d1;text-decoration:line-through;")
+            name.setText(name.fontMetrics().elidedText(
+                lay.name, Qt.ElideMiddle, LEGEND_NAME_W))
+            name.setToolTip(lay.name)
             hl.addWidget(name)
+            hl.addStretch(1)
+            built.append(name)
             row.setCursor(Qt.PointingHandCursor)
             row.mousePressEvent = lambda e, lid=lay.id: self.toggle_visible(lid)  # type: ignore
             self.legend_layout.addWidget(row)
+        # 列宽按最长的那行定，短名字不会留一大块空白，超宽的也不许撑出去
+        widest = max((n.fontMetrics().horizontalAdvance(n.text()) for n in built),
+                     default=0)
+        for n in built:
+            n.setFixedWidth(max(96, min(widest, LEGEND_NAME_W)))
+        self._apply_legend_visibility()
+
+    def _apply_legend_visibility(self) -> None:
+        """图例只在「有可见图层」时显示（整块隐藏的入口已去掉）。"""
+        has_rows = self.legend_layout.count() > 0
+        self.legend.setVisible(has_rows and not self.legend_hidden)
+        if hasattr(self, "legend_scroll"):
+            self.legend_scroll.setVisible(not self.legend_collapsed)
+            self.legend_toggle.setText("展开 ▸" if self.legend_collapsed else "收起 ▾")
+            self.legend_toggle.setToolTip(
+                "展开图例条目" if self.legend_collapsed else "收起图例条目，标题留着")
+
+    def _apply_legend_prefs(self, hidden=None, collapsed=None) -> None:
+        """恢复会话时套用图例的收起偏好。
+
+        右上角那个「▤ 图例」按钮已经去掉了，整块隐藏没有入口了；老会话里
+        若还记着 `hidden=True`，这里一律按「显示」处理，否则图例恢复出来是
+        藏着的，用户找不到开关把它叫回来。`collapsed` 照旧生效。
+        """
+        self.legend_hidden = False
+        if collapsed is not None:
+            self.legend_collapsed = bool(collapsed)
+        self._apply_legend_visibility()
+
+    def toggle_legend(self, checked: bool | None = None) -> None:
+        """整块图例显示/隐藏。
+
+        地图右上角的「▤ 图例」按钮已经去掉了（图例标题上的箭头能收起条目），
+        这个方法留给脚本和会话恢复用：不传参数就取反。
+        """
+        hid = bool(getattr(self, "legend_hidden", False))
+        self.legend_hidden = (not hid) if checked is None else (not bool(checked))
+        self._apply_legend_visibility()
+        QTimer.singleShot(0, self._persist_state)
+        self.set_status("图例已隐藏。" if self.legend_hidden else "图例已显示。")
+
+    def toggle_legend_body(self) -> None:
+        """图例标题上的箭头：只收起/展开条目，标题还留着。"""
+        self.legend_collapsed = not self.legend_collapsed
+        self._apply_legend_visibility()
+        QTimer.singleShot(0, self._persist_state)
 
     def toggle_visible(self, layer_id: str, visible: bool | None = None) -> None:
         """切换图层显隐。
@@ -1987,6 +2633,7 @@ class MainWindow(QMainWindow):
         self.visible[layer_id] = bool(visible)
         self._sync_eye(layer_id, bool(visible))
         self.map.invalidate()
+        self.digitizer.sync_layer()
         if getattr(self, "map_compare", None) is not None and self.map_compare.active:
             self.map_compare.set_layer_visibility(layer_id, bool(visible))
         # 显隐也立刻持久化：否则用户关掉大图层后直接关窗崩溃，下次启动
@@ -2023,6 +2670,7 @@ class MainWindow(QMainWindow):
             return
         lid = cur.data(Qt.UserRole)
         self.current_layer = lid
+        self.digitizer.sync_layer()
         self.map.set_select_target(lid)
         lay = self.store.get(lid)
         if lay:
@@ -2031,14 +2679,37 @@ class MainWindow(QMainWindow):
     def _layer_menu(self, pos) -> None:
         item = self.layer_list.itemAt(pos)
         if item is None:
+            # 列表空白处：只剩「清空全部图层」这一件事（单层的菜单在行上）
+            menu = self._empty_layer_menu()
+            menu.exec(self.layer_list.mapToGlobal(pos))
             return
-        lid = item.data(Qt.UserRole)
-        lay = self.store.get(lid)
+        menu = self._layer_menu_actions(item.data(Qt.UserRole))
+        if menu is None:
+            return
+        menu.exec(self.layer_list.mapToGlobal(pos))
+
+    def _empty_layer_menu(self) -> QMenu:
+        """列表空白处的右键菜单（只构造不弹出，方便测试）。"""
+        menu = QMenu(self)
+        n = len(self.store.layers)
+        act = menu.addAction(f"清空全部图层（{n} 个）…" if n else "清空全部图层")
+        act.setEnabled(bool(n))
+        act.triggered.connect(self.clear_layers)
+        menu.aboutToHide.connect(menu.deleteLater)
+        return menu
+
+    def _layer_menu_actions(self, layer_id: str) -> QMenu | None:
+        """图层行的右键菜单（只构造不弹出，方便测试和别处复用）。"""
+        lay = self.store.get(layer_id)
         if lay is None:
-            return
+            return None
+        lid = layer_id
         menu = QMenu(self)
         menu.addAction("缩放到图层", lambda: self.map.fit_layer(lid))
+        menu.addAction("属性…", lambda: self.open_layer_properties(lid))
         menu.addAction("属性表", lambda: self.open_table(lid))
+        if not getattr(lay, "is_raster", False) and not lay.db_spec:
+            menu.addAction("编辑要素", lambda: self._edit_layer_features(lid))
         menu.addAction("图层样式…", lambda: self.open_layer_style(lid))
         menu.addAction("重命名…", lambda: self.rename_layer(lid))
         menu.addAction("复制图层", lambda: self.duplicate_layer(lid))
@@ -2054,53 +2725,116 @@ class MainWindow(QMainWindow):
         self._add_export_actions(ex, lay, lid)
         menu.addSeparator()
         menu.addAction("删除图层", lambda: self.delete_layer(lid))
-        menu.exec(self.layer_list.mapToGlobal(pos))
+        menu.aboutToHide.connect(menu.deleteLater)
+        return menu
+
+    def _edit_layer_features(self, layer_id: str) -> None:
+        if self.digitizer.layer is not None and self.digitizer.layer.id == layer_id:
+            self.map.setFocus()
+            return
+        self.current_layer = layer_id
+        self.refresh_layers()
+        self.digitizer.start()
 
     def _add_export_actions(self, menu: QMenu, lay, lid: str) -> None:
-        """按图层类型填导出菜单：栅格复制原文件，矢量才给 GeoJSON/GPKG/SHP/CSV。"""
+        """按图层类型填导出菜单：栅格复制原文件，矢量才给 GeoJSON/GPKG/GDB/SHP/CSV。"""
         if getattr(lay, "is_raster", False):
             menu.addAction("导出栅格文件（复制原文件）…",
                            lambda _=False: self.export_layer(lid))
             return
         for label, fmt in (("GeoJSON", "geojson"), ("GeoPackage", "gpkg"),
+                           ("Esri FileGDB (gdb)", "gdb"),
                            ("Shapefile (zip)", "shp"), ("CSV 属性表", "csv")):
             menu.addAction(label, lambda _=False, f=fmt: self.export_layer(lid, f))
 
-    def open_layer_style(self, layer_id: str) -> None:
-        """图层右键 →「图层样式…」：改渲染符号 / 要素标注。"""
+    def open_layer_properties(self, layer_id: str) -> None:
+        """图层右键 →「属性…」：只读弹窗显示图层的元信息与字段。
+
+        和「属性表」分开：属性表看的是数据行，这里看的是图层本身
+        （坐标系、要素数、范围、来源、样式），不需要把整层数据读进来。
+        """
         lay = self.store.get(layer_id)
         if lay is None:
             return
-        dlg = LayerStyleDialog(lay, self)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        self.apply_layer_style(layer_id, dlg.style())
-        self.set_status(f"已更新「{lay.name}」的样式")
+        dlg = LayerPropertiesDialog(lay, self, store=self.store)
+        dlg.exec()
 
-    def apply_layer_style(self, layer_id: str, style: dict) -> None:
-        """把弹窗结果写回图层，并让地图立刻按新样式重画。"""
+    def open_layer_style(self, layer_id: str) -> None:
+        """图层右键 →「图层样式…」：改渲染符号 / 要素标注。
+
+        拖动滑块时地图立刻跟着变（`changed` → `preview_layer_style`），点
+        「保存」才落盘；点「取消」把打开前的样式原样画回去。以前只有弹窗里
+        那个小预览会变，地图要等保存，用户很容易以为「设了不透明还是透明」。
+        """
         lay = self.store.get(layer_id)
-        if lay is None or not isinstance(style, dict):
+        if lay is None:
             return
+        old = dict(getattr(lay, "style", None) or {})
+        dlg = LayerStyleDialog(lay, self)
+        pending: dict = {"st": None, "touched": False}
+
+        def _tick() -> None:
+            st = pending.pop("st", None)
+            if st is not None:
+                pending["touched"] = True
+                self.preview_layer_style(layer_id, st)
+
+        # 拖动滑块会连着发很多次 changed：合并成 70ms 一次，别每一档都重画整层
+        timer = QTimer(dlg)
+        timer.setSingleShot(True)
+        timer.setInterval(70)
+        timer.timeout.connect(_tick)
+
+        def _on_changed() -> None:
+            pending["st"] = dlg.style()
+            timer.start()
+
+        dlg.changed.connect(_on_changed)
+        accepted = dlg.exec() == QDialog.Accepted
+        timer.stop()
+        if accepted:
+            self.apply_layer_style(layer_id, dlg.style())
+            self.set_status(f"已更新「{lay.name}」的样式")
+        elif pending["touched"]:
+            self.apply_layer_style(layer_id, old)
+
+    def _take_layer_style(self, lay, style: dict) -> None:
+        """把弹窗给的样式规范一遍写回图层（颜色同步到图层行/图例）。"""
         from app.layer_style import geom_kind, normalize_raster_style, normalize_vector_style
 
         if getattr(lay, "is_raster", False):
             lay.style = normalize_raster_style(style, getattr(lay, "style", None))
             lay.rev = int(getattr(lay, "rev", 0) or 0) + 1
             lay.stats = None
-        else:
-            try:
-                geom = str((lay.meta() or {}).get("geomType") or "")
-            except Exception:  # noqa: BLE001
-                geom = ""
-            st = normalize_vector_style(style, getattr(lay, "op", "") or "",
-                                        getattr(lay, "color", "#2f6fed"), geom)
-            lay.style = st
-            # 图例小块 / 图层行左侧色块跟着主色走，否则「改了样式但色块没变」很性
-            kind = geom_kind(geom)
-            lay.color = (st["point_color"] if kind == "point"
-                         else st["stroke_color"] if kind == "line"
-                         else st["fill_color"])
+            return
+        try:
+            geom = str((lay.meta() or {}).get("geomType") or "")
+        except Exception:  # noqa: BLE001
+            geom = ""
+        st = normalize_vector_style(style, getattr(lay, "op", "") or "",
+                                    getattr(lay, "color", "#2f6fed"), geom)
+        lay.style = st
+        # 图例小块 / 图层行左侧色块跟着主色走，否则「改了样式但色块没变」很性
+        kind = geom_kind(geom)
+        lay.color = (st["point_color"] if kind == "point"
+                     else st["stroke_color"] if kind == "line"
+                     else st["fill_color"])
+
+    def preview_layer_style(self, layer_id: str, style: dict) -> None:
+        """只把样式画到地图上：不落盘、不重建图层列表（弹窗拖动时走这里）。"""
+        lay = self.store.get(layer_id)
+        if lay is None or not isinstance(style, dict):
+            return
+        self._take_layer_style(lay, style)
+        self.map.refresh_layer_style(layer_id)
+        self._refresh_legend()
+
+    def apply_layer_style(self, layer_id: str, style: dict) -> None:
+        """把弹窗结果写回图层，并让地图立刻按新样式重画。"""
+        lay = self.store.get(layer_id)
+        if lay is None or not isinstance(style, dict):
+            return
+        self._take_layer_style(lay, style)
         self.map.refresh_layer_style(layer_id)
         # 图例/图层行要按新颜色重画
         self.refresh_layers()
@@ -2168,6 +2902,7 @@ class MainWindow(QMainWindow):
                 row.eye.setChecked(bool(self.visible.get(lid, True)))
                 row.eye.blockSignals(False)
         self.map.invalidate()
+        self.digitizer.sync_layer()
         if getattr(self, "map_compare", None) is not None and self.map_compare.active:
             for lid, vis in self.visible.items():
                 self.map_compare.set_layer_visibility(lid, bool(vis))
@@ -2232,6 +2967,11 @@ class MainWindow(QMainWindow):
         self.refresh_layers()
 
     def undo(self) -> None:
+        if self._busy:
+            self.set_status("当前任务完成后可撤销")
+            return
+        if self.digitizer.layer is not None and self.digitizer.undo_draft():
+            return
         if not self._undo_stack:
             self.set_status("没有可撤销的操作")
             return
@@ -2248,9 +2988,16 @@ class MainWindow(QMainWindow):
                 lay.name = act["old"]
                 self.refresh_layers()
             self.set_status(f"已撤销重命名：「{act['old']}。")
+        elif act["kind"] == "edit":
+            self._swap_edit_data(act, forward=False)
+            names = "、".join(it["name"] for it in act["items"])
+            self.set_status(f"已撤销对「{names}」的修改")
         self._redo_stack.append(act)
 
     def redo(self) -> None:
+        if self._busy:
+            self.set_status("当前任务完成后可重做")
+            return
         if not self._redo_stack:
             self.set_status("没有可重做的操作")
             return
@@ -2274,7 +3021,28 @@ class MainWindow(QMainWindow):
                 lay.name = act["new"]
                 self.refresh_layers()
             self.set_status(f"已重做重命名：「{act['new']}。")
+        elif act["kind"] == "edit":
+            self._swap_edit_data(act, forward=True)
+            names = "、".join(it["name"] for it in act["items"])
+            self.set_status(f"已重做对「{names}」的修改")
         self._undo_stack.append(act)
+
+    def _swap_edit_data(self, act: dict, forward: bool) -> None:
+        """就地修改的撤销/重做：撤销写回 `old`，重做写回 `new`。
+
+        `items` 里每条是 `{id, name, old, new}`，两份数据都留着不删，
+        反复 Ctrl+Z / Ctrl+Y 都不用重新算。
+        """
+        for it in act.get("items") or []:
+            lay = self.store.get(it["id"])
+            if lay is None:
+                continue
+            lay.gdf = it["new"] if forward else it["old"]
+            if self.digitizer.layer is lay and self.digitizer.frame.crs == lay.gdf.crs:
+                self.digitizer.frame = lay.gdf
+                self.digitizer.cancel(clear_selection=True)
+            self.map.drop_cache(it["id"])
+        self.refresh_layers()
 
     def _push_undo_no_clear(self, action: dict) -> None:
         self._undo_stack.append(action)
@@ -2282,7 +3050,11 @@ class MainWindow(QMainWindow):
             self._undo_stack.pop(0)
 
     def _escape(self) -> None:
-        """Esc：先清选区，再清高亮。"""
+        """Esc 优先取消当前地图编辑。"""
+        if self.digitizer.layer is not None:
+            if not self.digitizer.cancel():
+                self.digitizer.stop()
+            return
         if self.map.selection_count():
             self.map.clear_selection()
             self.set_status("已清除选区")
@@ -2437,12 +3209,18 @@ class MainWindow(QMainWindow):
         files: list[Path] = []
         selections: dict[str, list[str]] = {}
         for e in entries:
+            if e.get("kind") == "online":
+                self.add_online_map(e["online"])
+                continue
             p = Path(e["path"])
             if p not in files:
                 files.append(p)
             if e.get("layer"):
                 selections.setdefault(str(p), []).append(str(e["layer"]))
-        self._load_files(files, source="导入数据", selections=selections)
+        if files:
+            self._load_files(files, source="导入数据", selections=selections)
+        else:
+            self._cleanup_tmp()
 
     def load_paths(self, paths: list[str]) -> None:
         # 导入不再被「有任务在跑」直接拒绝：排到当前任务后面即可
@@ -2926,6 +3704,69 @@ class MainWindow(QMainWindow):
         self._task_handlers[task.id] = {"kind": "import", "user": "示例数据"}
         self._update_task_ui()
 
+    def clear_chat(self) -> None:
+        """清空对话，**图层保留**（聊天头部那个 ⟲）。
+
+        以前这个按钮调的是 `clear_all`，顺手把图层也清了 —— 用户想换个话题，
+        结果地图和图层列表一起空了。要清图层走图层列表空白处右键
+        「清空全部图层…」，或者逐个删。
+        """
+        if self.tasks.running_count or self.tasks.pending_count:
+            QMessageBox.information(self, "正在执行", "还有 Agent 任务在跑，先等它结束或停止任务。")
+            return
+        # 保留旧会话（DB 里可追溯），当前窗口开一个新会话。
+        # 只有默认对话跟 DB 会话绑定；其它对话标签是内存里的，清掉就行。
+        if (self.persist and self.agent_db is not None
+                and self.chat is getattr(self, '_default_chat', None)):
+            self._persist_state(force_cache=True)
+            try:
+                session = self.agent_db.create_session(self.project_id, "新会话")
+                self.session_id = session.id
+                if self.memory is not None:
+                    self.memory.session_id = self.session_id
+                # 新会话要重新绑定 runtime，否则 run 会挂到旧 session 上
+                self.runtime.bind_session(self.project_id, self.session_id)
+            except Exception:
+                pass
+        self.history.clear()
+        self.planner.memory.update({"last_tool": "", "last_args": {}, "last_layer": None,
+                                    "last_plan": [], "last_lines": []})
+        try:
+            self.planner.llm_stats.update({"calls": 0, "prompt_tokens": 0,
+                                           "completion_tokens": 0,
+                                           "cache_hit_tokens": 0, "seconds": 0.0})
+        except Exception:
+            pass
+        self._pending_clarify = None
+        self._live_plans.clear()
+        self._live_thinking.clear()
+        self._active_plan_uid = ""
+        self.chat.clear()
+        self._persist_state()
+        self.workspace.refresh()
+        self.workspace.set_current(self.session_id)
+        self._greet()
+        self._update_chat_metrics()
+        self.set_status("已清空对话（图层保留）")
+
+    def clear_layers(self) -> None:
+        """删掉全部图层（对话和历史记录不动）。"""
+        n = len(self.store.layers)
+        if not n:
+            return
+        ok = QMessageBox.question(
+            self, "清空图层",
+            f"删除全部 {n} 个图层？\n只从会话里移除，磁盘上的原始文件不会被删。")
+        if ok != QMessageBox.StandardButton.Yes:
+            return
+        self.store.clear(preserve_cache=True)
+        self.visible.clear()
+        self.current_layer = None
+        self.map.drop_cache()
+        self._persist_state()
+        self.refresh_layers()
+        self.set_status(f"已清空 {n} 个图层")
+
     def clear_all(self) -> None:
         if self.tasks.running_count or self.tasks.pending_count:
             QMessageBox.information(self, "正在执行", "还有 Agent 任务在跑，先等它结束或停止任务。")
@@ -2956,6 +3797,7 @@ class MainWindow(QMainWindow):
             pass
         self._pending_clarify = None
         self._live_plans.clear()
+        self._live_thinking.clear()
         self._active_plan_uid = ""
         self.map.drop_cache()
         self.chat.clear()
@@ -3006,6 +3848,14 @@ class MainWindow(QMainWindow):
 
     def _restore_assistant(self, m: Message) -> None:
         """恢复一条 assistant 消息，按 part 顺序重建卡片和文本。"""
+        think = self._part(m, "thinking")
+        if think is not None:
+            text = str((think.content or {}).get("text") or "").strip()
+            if text:
+                try:
+                    self.chat.add_thinking(text)
+                except Exception:
+                    pass
         clarify = self._part(m, "clarify")
         if clarify is not None:
             content = clarify.content or {}
@@ -3068,6 +3918,9 @@ class MainWindow(QMainWindow):
                 "layers": self._layer_descriptors(force_cache),
                 "visible": {lid: bool(v) for lid, v in self.visible.items()},
                 "current_layer": self.current_layer or "",
+                # 图例的显示/收起跟着会话走，下次打开还是用户上次的偏好
+                "legend": {"hidden": bool(getattr(self, "legend_hidden", False)),
+                           "collapsed": bool(getattr(self, "legend_collapsed", False))},
                 # 2 = 图层顺序完全由面板决定（背景算子不再固定垫底，
                 "layer_order": 2,
             }
@@ -3097,6 +3950,7 @@ class MainWindow(QMainWindow):
                 "style": dict(getattr(lay, "style", None) or {}),
                 "source_path": getattr(lay, "source_path", "") or "",
                 "source_layer": getattr(lay, "source_layer", "") or "",
+                "geom_hint": getattr(lay, "geom_hint", "") or "",
                 # 在线地图：URL/加载方式随会话保存，恢复时重新取瓦片，不缓存图片
                 "online": dict(getattr(lay, "online", None) or {}) or None,
             }
@@ -3267,6 +4121,7 @@ class MainWindow(QMainWindow):
                             op=str(d.get("op") or ""),
                             created_at=float(d.get("created_at") or time.time()),
                             cache_path=cache,
+                            geom_hint=d.get("geom_hint") or "",
                             style=d.get("style"))
                     else:
                         errors.append(f"{name}（源文件和缓存都不存在）")
@@ -3300,7 +4155,7 @@ class MainWindow(QMainWindow):
                         "name": name,
                         "color": lay.color,
                         "count": int(d.get("count") or pm.get("count") or 0),
-                        "geomType": str(pm.get("geomType") or "Unknown"),
+                        "geomType": str(pm.get("geomType") or lay.geom_hint or "Unknown"),
                         "crs": str(pm.get("crs") or "未定义"),
                         "crsName": str(pm.get("crsName") or pm.get("crs") or "未定义"),
                         "bounds": list(pm.get("bounds") or []),
@@ -3322,7 +4177,11 @@ class MainWindow(QMainWindow):
         cur = str(state.get("current_layer") or "")
         self.current_layer = cur if cur in self.store.layers else (
             next(reversed(self.store.layers), None) if self.store.layers else None)
+        legend = state.get("legend") or {}
+        if isinstance(legend, dict):
+            self._apply_legend_prefs(legend.get("hidden"), legend.get("collapsed"))
         self.refresh_layers(fit=True)
+        self._apply_legend_visibility()
         if errors:
             self.chat.add_agent("这些图层未能恢复：\n" + "\n".join(errors[:6]))
 
@@ -3400,9 +4259,11 @@ class MainWindow(QMainWindow):
             self._maybe_offer_pyramids(raster_paths)
         self._pending_clarify = None
         self._clarify_answer = None
+        self._last_auto_mode = ""
         self._tool_rerun_inflight = False
         self._last_run_id = ""
         self._live_plans.clear()
+        self._live_thinking.clear()
         self._active_plan_uid = ""
         self.store.clear(preserve_cache=True)
         self.visible.clear()
@@ -3422,7 +4283,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "任务执行中", "先等当前任务结束，再新建会话。")
             return
         if not self.persist or self.agent_db is None:
-            self.clear_all()
+            self.clear_chat()
             return
         self._persist_state(force_cache=True)
         try:
@@ -3445,9 +4306,11 @@ class MainWindow(QMainWindow):
             pass
         self._pending_clarify = None
         self._clarify_answer = None
+        self._last_auto_mode = ""
         self._tool_rerun_inflight = False
         self._last_run_id = ""
         self._live_plans.clear()
+        self._live_thinking.clear()
         self._active_plan_uid = ""
         self.store.clear(preserve_cache=True)
         self.visible.clear()
@@ -3502,100 +4365,47 @@ class MainWindow(QMainWindow):
 
     def _greet(self) -> None:
         self.chat.add_agent(
-            "我是你的空间分析助手。数据拖进来后，直接用中文说需求就行，例如：\n· 对「地块」做 500 米缓冲区，按用地类型融合\n· 用「行政区」裁剪「地块」，再统计各类面积\n· 给「学校」做 1 公里覆盖圈，看覆盖了哪些地块\n\n每一步运算都会生成新图层，原数据只读不改。")
+            "添加数据后，可以在下方用 @ 选择图层，再描述分析任务。\n"
+            "例如：给学校生成 500 米缓冲区。")
 
     def _refresh_tools(self) -> None:
-        """工具库：先分「矢量 / 栅格」，再按功能分组，每组可收缩。
-
-        一级分类（矢量 / 栅格）和二级功能分组都是 `CollapsibleSection`；
-        组内工具仍两列排开。折叠状态存在 `self._tool_collapsed`，刷新
-        （载入自定义工具、新建工具后）不会把用户展开的面板重新弹开。
-        """
-        while self.tool_box.count():
-            it = self.tool_box.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                # 立即摘掉那个 widget：只 deleteLater 的话，它到下一轮 DeferredDelete
-                # 之前仍会作为子控件画在旧坐标上，刷新瞬间出现「残影」。
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-
         from app.agent import TOOL_GROUP, TOOL_LABEL, TOOL_SPECS
         TOOL_SPEC_BY_NAME.clear()
         TOOL_SPEC_BY_NAME.update({t["name"]: t.get("desc", "") for t in TOOL_SPECS})
         TOOL_SPEC_GROUP.clear()
         TOOL_SPEC_GROUP.update(TOOL_GROUP)
 
-        self.tool_box.setContentsMargins(12, 0, 12, 10)
-
-        # 在线地图不是 Agent 算子（不需要大模型、也不经过 OPERATIONS），
-        # 单独放一个固定入口；放在最上面，找底图时不用先展开矢量/栅格。
-        online_key = "base|在线底图"
-        online_sec = CollapsibleSection(
-            "底图", 1, level="group",
-            collapsed=online_key in self._tool_collapsed)
-        online_btn = QPushButton("在线地图")
-        online_btn.setObjectName("chip")
-        online_btn.setCursor(Qt.PointingHandCursor)
-        online_btn.setToolTip(
-            "添加 XYZ / WMTS / WMS 在线底图（含天地图；支持 Token、自定义参数和请求头）")
-        online_btn.clicked.connect(self.open_online_map_dialog)
-        online_sec.add_chip(online_btn, span=2)
-        online_sec.header.toggled.connect(
-            lambda checked, k=online_key: self._remember_tool_section(k, checked))
-        self.tool_box.addWidget(online_sec)
-
+        query = self.tool_search.text().strip().casefold()
+        self.tool_tree.clear()
         total = 0
         for kind, sections in self._tool_tree():
-            sections = [(title, names) for title, names in sections if names]
-            if not sections:
-                continue
-            kind_count = sum(len(names) for _, names in sections)
-            kind_key = f"kind|{kind}"
-            kind_sec = CollapsibleSection(
-                kind, kind_count, level="kind",
-                collapsed=kind_key in self._tool_collapsed)
+            parent = QTreeWidgetItem([kind])
             for title, names in sections:
-                key = f"{kind}|{title}"
-                sec = CollapsibleSection(
-                    title, len(names), level="group",
-                    collapsed=key in self._tool_collapsed)
-                for name in names:
-                    b = QPushButton(TOOL_LABEL.get(name, name))
-                    b.setObjectName("toolChip")
-                    b.setCursor(Qt.PointingHandCursor)
-                    b.setToolTip(TOOL_SPEC_BY_NAME.get(name, "") or name)
-                    b.clicked.connect(lambda _=False, n=name: self._insert_template(n))
-                    sec.add_chip(b)
-                sec.header.toggled.connect(
-                    lambda checked, k=key: self._remember_tool_section(k, checked))
-                kind_sec.add_section(sec)
-            kind_sec.header.toggled.connect(
-                lambda checked, k=kind_key: self._remember_tool_section(k, checked))
-            self.tool_box.addWidget(kind_sec)
-            total += kind_count
+                matches = [name for name in names if not query or query in
+                           f"{kind} {title} {name} {TOOL_LABEL.get(name, '')}".casefold()]
+                if not matches:
+                    continue
+                group = QTreeWidgetItem([title])
+                for name in matches:
+                    leaf = QTreeWidgetItem([TOOL_LABEL.get(name, name)])
+                    leaf.setData(0, Qt.UserRole, name)
+                    leaf.setToolTip(0, TOOL_SPEC_BY_NAME.get(name, "") or name)
+                    group.addChild(leaf)
+                parent.addChild(group)
+                total += len(matches)
+            if parent.childCount():
+                self.tool_tree.addTopLevelItem(parent)
+                parent.setExpanded(True)
+        if query:
+            self.tool_tree.expandAll()
         self.tool_badge.setText(str(total))
-        # 停用的工具不显示，但要让用户知道它们去哪了，否则会以为工具「丢了」。
-        from app.engine import OPERATIONS
-        hidden = len([n for n in tool_prefs.disabled_names() if n in OPERATIONS])
-        self.tool_badge.setToolTip(
-            f"共 {total + hidden} 个工具"
-            + (f"，其中 {hidden} 个已停用（Agent 设置 →「工具」）" if hidden else "")
-            + "；底图「在线地图」是独立入口，不计入算子数")
-        # 让 QScrollArea 的 host 立刻按新内容算高度；否则首次刷新后
-        # 面板会停留在视口高度，折叠 / 展开也不跟手。
-        self.tool_box.activate()
-        self.tool_host.adjustSize()
+        if query and not total:
+            self.tool_tree.addTopLevelItem(QTreeWidgetItem(["没有匹配的工具"]))
 
-    def _remember_tool_section(self, key: str, expanded: bool) -> None:
-        if expanded:
-            self._tool_collapsed.discard(key)
-        else:
-            self._tool_collapsed.add(key)
-        # 隐藏/显示 body 后重新计算滚动内容高度，避免出现一大片空白或内容被裁掉。
-        self.tool_box.activate()
-        self.tool_host.adjustSize()
+    def _open_tool_tree_item(self, item, _column: int) -> None:
+        tool = item.data(0, Qt.UserRole)
+        if tool:
+            self.open_direct_tool(str(tool))
 
     @staticmethod
     def _tool_tree(include_disabled: bool = False) -> list[tuple[str, list[tuple[str, list[str]]]]]:
@@ -3616,6 +4426,92 @@ class MainWindow(QMainWindow):
                 out.append((label, names))
         return out
 
+    def open_direct_tool(self, tool: str) -> None:
+        """通过参数表单直接运行注册算子。"""
+        from app.engine import OPERATIONS
+        from app.agent import TOOL_LABEL
+        operation = OPERATIONS.get(tool)
+        if operation is None:
+            QMessageBox.warning(self, "工具不可用", f"找不到算子 {tool}")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(TOOL_LABEL.get(tool, tool))
+        dialog.setMinimumWidth(390)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        fields = {}
+        layer_keys = {"layer", "other", "mask", "layer2", "join_layer", "raster",
+                      "target", "target_layer"}
+        for name, parameter in list(inspect.signature(operation).parameters.items())[1:]:
+            if parameter.kind in (inspect.Parameter.VAR_POSITIONAL,
+                                  inspect.Parameter.VAR_KEYWORD):
+                continue
+            if name in layer_keys and self.store.layers:
+                widget = QComboBox()
+                if parameter.default is not inspect.Parameter.empty:
+                    widget.addItem("不指定", None)
+                for layer in self.store.layers.values():
+                    widget.addItem(layer.name, layer.id)
+                if self.current_layer:
+                    index = widget.findData(self.current_layer)
+                    if index >= 0:
+                        widget.setCurrentIndex(index)
+            else:
+                widget = QLineEdit()
+                if parameter.default is not inspect.Parameter.empty and parameter.default is not None:
+                    widget.setText(str(parameter.default))
+                if parameter.default is inspect.Parameter.empty:
+                    widget.setPlaceholderText("必填")
+                else:
+                    widget.setPlaceholderText("可选")
+            widget.setAccessibleName(name)
+            form.addRow(name, widget)
+            fields[name] = (widget, parameter)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("运行")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        args = {}
+        for name, (widget, parameter) in fields.items():
+            if isinstance(widget, QComboBox):
+                value = widget.currentData()
+            else:
+                raw = widget.text().strip()
+                if not raw:
+                    value = None
+                else:
+                    try:
+                        value = json.loads(raw)
+                    except ValueError:
+                        value = raw
+            if value is None:
+                if parameter.default is inspect.Parameter.empty:
+                    QMessageBox.warning(self, "缺少参数", f"请填写 {name}")
+                    return
+                continue
+            args[name] = value
+
+        label = TOOL_LABEL.get(tool, tool)
+        self.chat.add_user(f"工具树 · {label}")
+        chat = self.chat
+
+        def job(token):
+            steps, lines, layers = run_plan(
+                self.store, [{"tool": tool, "args": args}], cancel_token=token)
+            return {"user": label, "steps": steps, "lines": lines,
+                    "layers": layers, "source": "tool_tree"}
+
+        task = self.runtime.submit_run(job, kind="agent", label=label,
+                                       priority=PRIORITY_CHAT)
+        self._task_handlers[task.id] = {"kind": "agent", "user": label, "chat": chat}
+        self._update_task_ui()
+
     def _insert_template(self, tool: str) -> None:
         cur = self.store.get(self.current_layer)
         lname = cur.name if cur else (next(iter(self.store.layers.values())).name
@@ -3624,23 +4520,6 @@ class MainWindow(QMainWindow):
         tpl = TOOL_TEMPLATES.get(tool, TOOL_LABEL_FALLBACK(tool))
         self.chat.input.setPlainText(tpl.replace("{L}", lname).replace("{O}", other))
         self.chat.input.setFocus()
-
-    def open_online_map_dialog(self) -> None:
-        """工具库 →「底图 / 在线地图」：填地址、加载方式、名称后加入图层。"""
-        dlg = OnlineMapDialog(self)
-        accepted = dlg.exec() == QDialog.Accepted
-        if not accepted:
-            dlg.deleteLater()
-            self.set_status("已取消添加在线地图")
-            return
-        try:
-            cfg = dlg.config()
-        except Exception as e:  # noqa: BLE001
-            dlg.deleteLater()
-            self._error("在线地图", str(e))
-            return
-        dlg.deleteLater()
-        self.add_online_map(cfg)
 
     def add_online_map(self, cfg: dict) -> None:
         """登记一个在线底图图层，并放在图层栈最底部（底图不压住矢量）。"""
@@ -3675,13 +4554,24 @@ class MainWindow(QMainWindow):
         """
         if not _auto_tool_retry:
             self._tool_rerun_inflight = False
+        if self._clarify_answer is None:
+            # 新提的需求：上一次澄清链里的「问了几遍」计数清零
+            self._clarify_asked.clear()
         # 用户没点选项、直接在输入框回答：把旧问题卡落成“已回答”，
         # 下次恢复时不再是一张能点的过期待办。
-        if self._pending_clarify is not None and self._clarify_answer is None:
-            pending = self._pending_clarify
+        # 同时把「问题 + 这句回答」记成结构化澄清上下文；否则模型只看到
+        # 「不需要要素」这种短句，不知道它在回答什么，就容易答非所问。
+        pending = self._pending_clarify
+        if pending is not None and self._clarify_answer is None:
             self._save_clarify_state(pending, "answered", None,
                                      "用户在输入框里回答了这个问题。")
             self._pending_clarify = None
+            self._clarify_answer = {
+                "question": str(pending.get("question") or ""),
+                "options": list(pending.get("options") or []),
+                "origin": str(pending.get("origin") or text),
+                "answer": text, "answered": text,
+            }
         self.chat.add_user(display if display is not None else text)
         sel_note = self._apply_selection_as_layer()
         cfg = load_cfg()
@@ -3698,15 +4588,31 @@ class MainWindow(QMainWindow):
         if mentions:
             amb = ambiguity_question(mentions)
             if amb is not None:
-                # 有歧义，走澄清，让用户点选项
-                self._pending_clarify = {
-                    "question": amb["question"],
-                    "options": amb["options"],
-                    "origin": text,
-                }
-                self.chat.add_clarify(amb["question"], amb["options"],
-                                      self._on_clarify_picked)
-                return
+                # 刚才那一问用户已经答了一个具体图层名（问题卡的选项就是图层全名）：
+                # 先拿答案把歧义落定，别再问一遍。不去认这一步的话，问句里那个
+                # 「@短名字」永远对不上真实图层名，就会一直循环问同一个问题。
+                answered = str((self._clarify_answer or {}).get("answer") or "")
+                if answered and apply_choice(mentions, answered):
+                    amb = ambiguity_question(mentions)
+                if amb is not None:
+                    asked = str((self._clarify_answer or {}).get("question") or "").strip()
+                    if asked and asked == str(amb.get("question") or "").strip():
+                        # 同一个歧义问第二遍了：停下来讲清楚，让用户点名，不再循环
+                        names = "、".join(f"「{lay.name}」"
+                                          for lay in (amb["mention"].candidates or [])[:4])
+                        self.chat.add_agent(
+                            f"还是没对上「{amb['mention'].name}」是哪一层（候选：{names}）。"
+                            "在左侧图层列表点一下要用的那层，或用 @ 引用完整名字再说一次。")
+                        return
+                    # 有歧义，走澄清，让用户点选项
+                    self._pending_clarify = {
+                        "question": amb["question"],
+                        "options": amb["options"],
+                        "origin": text,
+                    }
+                    self.chat.add_clarify(amb["question"], amb["options"],
+                                          self._on_clarify_picked)
+                    return
             good = [m for m in mentions if m.resolved]
             if good:
                 # 明确指定的图层优先当「当前图层。
@@ -3727,8 +4633,34 @@ class MainWindow(QMainWindow):
         # 否则模型看到「道路」两个字，不知道用户到底想干什么。
         clarify_ctx = self._clarify_answer
         self._clarify_answer = None
-        mem_text = self.memory.context(text) if self.memory is not None else ""
+        base_origin = str((clarify_ctx or {}).get("origin") or text)
+        # history 里可能残留旧的澄清拼接块；内容字段也做一次统一，避免模型
+        # 只拿到空 history 或指数级嵌套的用户消息。
+        model_history = clean_history(self.history, limit=8)
+        mem_parts: list[str] = []
+        if self.memory is not None:
+            try:
+                summary = self.memory.summary(self.session_id)
+            except Exception:                   # noqa: BLE001
+                summary = ""
+            if summary:
+                mem_parts.append("会话摘要（用于延续当前任务）：\n" + summary[:1800])
+            mem_ctx = self.memory.context(text)
+            if mem_ctx:
+                mem_parts.append(mem_ctx)
+        mem_text = "\n\n".join(mem_parts)
         run_uid = f"run-{time.time_ns()}"
+        # 这一轮的气泡/步骤都送回到发起的那个对话标签页（用户中途切走也不串）
+        self._run_chats[run_uid] = self.chat
+        # 不再读界面上的手动模式；交给 Platform 按任务复杂度自动路由。
+        run_mode = "auto" if self.platform is not None else "workflow"
+        if self.platform is not None:
+            self.chat.set_mode_pending()
+            try:
+                ui = self.platform.store.config.setdefault("ui", {})
+                ui["last_mode"] = "auto"
+            except Exception:
+                pass
 
         def job(token):
             self.planner.store = self.store
@@ -3760,14 +4692,57 @@ class MainWindow(QMainWindow):
                         return ("cancel", "")
                 return (gate.action, gate.instruction)
 
-            res = run_agent(self.store, self.planner, text, current, cfg,
-                            self.history, use_llm=is_ready(cfg),
-                            cancel_token=token, memory_context=mem_text,
-                            clarify_context=clarify_ctx,
+            # 「多条候选选一条」（地名重名）走同一条跨线程通道。钩子装在本线程上
+            # （threading.local），不影响主线程/其它任务。
+            from app import place_lookup
+
+            def ask_place(question: str, options: list):
+                return self._ask_choice_sync(run_uid, question, options,
+                                             token=token, title="选择地名")
+
+            place_lookup.set_choice_hook(ask_place)
+            try:
+                if self.platform is not None:
+                    try:
+                        res = self.platform.run(
+                            run_mode, text, store=self.store, planner=self.planner,
+                            cfg=cfg, current=current, history=model_history,
+                            on_event=on_event, cancel_token=token,
+                            confirm_step=confirm_step if confirm_enabled else None,
+                            memory_context=mem_text, clarify_context=clarify_ctx,
                             mention_context=mention_ctx,
-                            on_event=on_event,
-                            confirm_step=confirm_step if confirm_enabled else None)
-            res["user"] = text
+                            allow_unconfirmed=not confirm_enabled,
+                            last_mode=str(getattr(self, "_last_auto_mode", "") or ""))
+                    except Exception as e:      # noqa: BLE001
+                        if run_mode == "workflow":
+                            raise
+                        # 新模式失败时退回成熟的工作流，至少把这一轮需求做完；
+                        # 错误原文留在 note 里，不让用户以为新模式静默成功了。
+                        res = run_agent(self.store, self.planner, text, current, cfg,
+                                        model_history, use_llm=is_ready(cfg),
+                                        cancel_token=token, memory_context=mem_text,
+                                        clarify_context=clarify_ctx,
+                                        mention_context=mention_ctx,
+                                        on_event=on_event,
+                                        confirm_step=(confirm_step if confirm_enabled
+                                                      else None))
+                        res["note"] = ((res.get("note") or "") +
+                                       f"\n自动模式运行失败，已回退工作流：{e}").strip()
+                        res["mode"] = "workflow"
+                        res["mode_fallback"] = "auto"
+                else:
+                    res = run_agent(self.store, self.planner, text, current, cfg,
+                                    model_history, use_llm=is_ready(cfg),
+                                    cancel_token=token, memory_context=mem_text,
+                                    clarify_context=clarify_ctx,
+                                    mention_context=mention_ctx,
+                                    on_event=on_event,
+                                    confirm_step=confirm_step if confirm_enabled else None)
+            finally:
+                place_lookup.clear_choice_hook()
+            # 界面/落库保留用户实际看到的那句话；完整拼接文本只用于模型输入。
+            res["user"] = display if display is not None else text
+            res["_origin"] = base_origin
             res["_run_uid"] = run_uid
             res["source"] = res.get("planner") or "rule"
             # 模型请求写新算子 → 真的去写，然后把代码交给用户确认
@@ -3779,13 +4754,15 @@ class MainWindow(QMainWindow):
 
         task = self.runtime.submit_run(job, kind="agent", label=text[:48],
                                        priority=PRIORITY_CHAT)
-        self._task_handlers[task.id] = {"kind": "agent", "user": text}
+        self._task_handlers[task.id] = {"kind": "agent", "user": text,
+                                        "chat": self.chat, "run_uid": run_uid}
         self._task_retry[task.id] = {"kind": "agent", "user": text}
         self._update_task_ui()
 
     def _on_task_event(self, task_id: str, event: str, payload) -> None:
         """主线程处理 TaskScheduler 事件。"""
         info = self._task_handlers.get(task_id) or {}
+        chat = info.get("chat") or self.chat
         label = info.get("user") or ""
         task = self.tasks.get(task_id)
         if task is not None and task.run_id:
@@ -3795,9 +4772,12 @@ class MainWindow(QMainWindow):
         elif event == "started":
             self._exec_t0 = time.time()
             self._exec_timer.start()
+            # 上一轮若异常中断，就地修改的旧数据还挂在 edit_log 上；
+            # 丢掉，别让这一轮的撤销记录串到上一轮。
+            self.store.take_edit_log()
             if info.get("kind") in ("agent", "opgen"):
-                self.chat.add_typing()
-                self.chat.set_typing_text("正在理解需求并生成计划…")
+                chat.add_typing()
+                chat.set_typing_text("正在理解需求并生成计划…")
             self.set_status(f"正在执行 · {label[:30]}")
             self._update_task_ui()
         elif event == "cancel_requested":
@@ -3807,7 +4787,7 @@ class MainWindow(QMainWindow):
             kind = info.get("kind")
             if kind in ("agent", "opgen"):
                 res = payload if isinstance(payload, dict) else {}
-                self._on_plan_done(res)
+                self._on_plan_done(res, chat)
             elif kind == "export":
                 try:
                     self._on_exported(Path(str(payload)))
@@ -3823,7 +4803,7 @@ class MainWindow(QMainWindow):
             self._task_handlers.pop(task_id, None)
             kind = info.get("kind")
             if kind in ("agent", "opgen"):
-                self._on_plan_failed(str(payload or "任务失败"))
+                self._on_plan_failed(str(payload or "任务失败"), chat)
             elif kind == "import":
                 self._on_load_failed(str(payload or "载入失败"))
             else:
@@ -3832,11 +4812,12 @@ class MainWindow(QMainWindow):
             self._update_task_ui()
         elif event == "cancelled":
             self._task_handlers.pop(task_id, None)
-            self.chat.remove_typing()
-            self.chat.set_tool_activity("", False)
+            chat.remove_typing()
+            chat.set_tool_activity("", False)
             uid = self._active_plan_uid
             if uid:
                 card = self._live_plans.pop(uid, None)
+                self._live_thinking.pop(uid, None)
                 if card is not None:
                     try:
                         card.fail("已取消")
@@ -3845,7 +4826,8 @@ class MainWindow(QMainWindow):
                 self._active_plan_uid = ""
             kind = info.get("kind")
             if kind in ("agent", "opgen"):
-                self.chat.add_agent("已取消当前任务。已生成的图层会保留。")
+                chat.add_agent("已取消当前任务。已生成的图层会保留。")
+            self._run_chats.pop(str(info.get("run_uid") or ""), None)
             self.set_status("已取消")
             self._update_task_ui()
 
@@ -4011,47 +4993,188 @@ class MainWindow(QMainWindow):
         else:
             gate.resolve("cancel", "")
 
+    def _handle_choice(self, payload: dict) -> None:
+        """主线程弹「多条里选一条」，后台（地名查询）线程在 gate 上等结果。"""
+        gate = payload.get("gate")
+        if not isinstance(gate, ChoiceGate) or gate.event.is_set():
+            return
+        question = str(payload.get("question") or "选一个：")
+        options = payload.get("options") or []
+        title = str(payload.get("title") or "选择一条")
+        self.set_status(question[:60])
+        dlg = ChoiceDialog(question, options, self, title=title)
+        try:
+            accepted = dlg.exec()
+        finally:
+            dlg.deleteLater()
+        if gate.event.is_set():
+            return
+        gate.resolve(dlg.index() if accepted == QDialog.Accepted else None)
+
+    def _ask_choice_sync(self, run_uid: str, question: str, options: list,
+                         token=None, title: str = "选择一条") -> int | None:
+        """后台线程用：把问题发给主线程弹窗，等用户点完再继续。"""
+        if token is not None and token.is_set():
+            return None
+        gate = ChoiceGate()
+        self.agent_event.emit(run_uid, "choice",
+                              {"gate": gate, "question": question,
+                               "options": list(options or []), "title": title})
+        while not gate.wait(0.25):
+            if token is not None and token.is_set():
+                return None
+        return gate.index
+
     def _on_agent_event(self, uid: str, kind: str, payload) -> None:
         """后台 Agent 的规划/步骤流事件（主线程执行）。"""
+        chat = self._chat_for_uid(uid)
         payload = payload if isinstance(payload, dict) else {}
         if kind == "confirm":
             self._handle_step_confirm(payload)
+            return
+        if kind == "choice":
+            self._handle_choice(payload)
+            return
+        if kind == "mode":
+            label = str(payload.get("mode_label") or payload.get("mode") or "")
+            agent = str(payload.get("agent") or "")
+            reason = str(payload.get("mode_reason") or "")
+            auto = bool(payload.get("auto"))
+            prefix = "自动选择 · " if auto else ""
+            chat.set_typing_text(
+                f"{prefix}{label}模式 · {agent or '智能体'} 正在规划…")
+            if auto:
+                chat.show_mode(str(payload.get("mode") or ""), reason)
+                chat.add_trace(
+                    f"自动选择 · {label}模式" + (f" · {reason}" if reason else ""))
+            else:
+                chat.add_trace(f"智能体 · {agent or '默认'} · {label}模式")
+            self.set_status(f"{prefix}{label}模式 · 正在理解需求")
+            return
+        if kind == "milestones":
+            items = payload.get("milestones") or []
+            if items:
+                chat.add_trace("拆出 %d 个里程碑 · %s" % (
+                    len(items), " [".join(str(m.get("title") or "") for m in items)))
+            note = str(payload.get("note") or "")
+            if note:
+                chat.add_trace(note[:300])
+            return
+        if kind == "thought":
+            text = str(payload.get("text") or "").strip()
+            if text:
+                chat.add_trace(f"思考 · {text[:300]}")
+            return
+        if kind == "thinking":
+            # 推理模型的思考过程：对话里给一块可折叠的「思考过程」，
+            # 轨迹页仍旧留一行摘要（排查时按时间线看更清楚）。
+            text = str(payload.get("text") or "").strip()
+            if not text:
+                return
+            card = self._live_thinking.get(uid)
+            if card is None:
+                card = chat.add_thinking(text)
+                self._live_thinking[uid] = card
+            else:
+                card.append(text)
+            chat.add_trace(f"思考过程 · {len(text)} 字")
+            return
+        if kind == "replanned":
+            items = payload.get("milestones") or []
+            chat.add_trace("重规划剩余工作 · %d 个里程碑" % len(items))
+            return
+        if kind == "tool":
+            title = str(payload.get("title") or payload.get("name") or "工具")
+            status = str(payload.get("status") or "")
+            msg = str(payload.get("message") or "")
+            if status == "running":
+                chat.set_tool_activity(title, True)
+                chat.add_trace(f"调用工具 · {title}")
+            elif status in ("ok", "error", "denied", "skip"):
+                chat.set_tool_activity("", False)
+                verb = {"ok": "完成", "error": "失败", "denied": "被拒绝",
+                        "skip": "跳过"}.get(status, status)
+                chat.add_trace(f"{verb} · {title}" + (f" · {msg[:160]}" if msg else ""))
+                self._update_chat_metrics()
+            return
+        if kind == "run_finished":
+            status = str(payload.get("status") or "")
+            if status in ("failed", "cancelled"):
+                self.set_status("本轮运行结束" + ("（失败）" if status == "failed" else "（已取消）"))
+            return
+        if kind == "milestone":
+            idx = int(payload.get("index") or 0)
+            title = str(payload.get("title") or "里程碑")
+            status = str(payload.get("status") or "")
+            card = self._live_plans.get(uid)
+            if card is not None and uid in self._milestone_uids:
+                try:
+                    card.update_step(idx, {
+                        "tool": "milestone", "label": title,
+                        "detail": str(payload.get("objective") or ""),
+                        "status": status,
+                        "message": str(payload.get("error") or ""),
+                    })
+                except Exception:
+                    pass
+            if status == "running":
+                total = int(payload.get("total") or 0)
+                chat.set_typing_text(
+                    f"长规划 · 里程碑 {idx + 1}/{total}：{title}")
+                self.set_status(f"长规划 · {idx + 1}/{total} · {title[:24]}")
+                chat.add_trace(f"里程碑 {idx + 1}/{total} · {title}")
+            elif status in ("done", "failed", "replanned"):
+                verb = {"done": "完成", "failed": "失败", "replanned": "已重规划"}[status]
+                tail = str(payload.get("error") or "")
+                chat.add_trace(f"里程碑{verb} · {title}" +
+                                    (f" · {tail[:120]}" if tail else ""))
             return
         if kind == "plan":
             plan = payload.get("plan") or []
             if not plan:
                 return
-            card = PlanCard(plan, str(payload.get("source") or ""), self)
+            milestone_mode = (payload.get("mode") == "long_plan"
+                              or bool(payload.get("milestone_mode")))
+            card = PlanCard(plan, str(payload.get("source") or ""), self,
+                            title_text="里程碑计划" if milestone_mode else "工具调用计划")
             self._live_plans[uid] = card
             self._active_plan_uid = uid
-            self.chat.remove_typing()
-            self.chat.add_plan(card)
-            self.chat.add_trace(
-                "规划完成 · " + " [".join(str(s.get("label") or s.get("tool") or "")
-                                           for s in plan))
-            self.set_status(f"计划已生成 · {len(plan)} 步，开始执行")
+            if milestone_mode:
+                self._milestone_uids.add(uid)
+            chat.remove_typing()
+            chat.add_plan(card)
+            chat.add_trace(
+                ("里程碑计划 · " if milestone_mode else "规划完成 · ")
+                + " [".join(str(s.get("label") or s.get("tool") or "")
+                            for s in plan)
+            )
+            self.set_status(f"{'里程碑' if milestone_mode else '计划'}已生成 · "
+                            f"{len(plan)} 步，开始执行")
             self._update_chat_metrics()
         elif kind == "step":
-            card = self._live_plans.get(uid)
-            if card is not None:
-                try:
-                    card.update_step(int(payload.get("index") or 0), payload)
-                except Exception:
-                    pass
+            # 长规划的计划卡放的是里程碑，工具步骤只在轨迹里展示，
+            # 否则步骤 index 会把里程碑行覆盖掉。
+            if uid not in self._milestone_uids:
+                card = self._live_plans.get(uid)
+                if card is not None:
+                    try:
+                        card.update_step(int(payload.get("index") or 0), payload)
+                    except Exception:
+                        pass
             status = str(payload.get("status") or "")
             label = str(payload.get("label") or payload.get("tool") or "工具")
             if status == "running":
-                self.chat.set_tool_activity(label, True)
-                self.chat.add_trace(f"调用工具 · {label}")
+                chat.set_tool_activity(label, True)
+                chat.add_trace(f"调用工具 · {label}")
             elif status == "confirm":
-                self.chat.set_tool_activity(f"等待确认 · {label}", True)
-                self.chat.add_trace(f"等待确认 · {label}")
+                chat.set_tool_activity(f"等待确认 · {label}", True)
+                chat.add_trace(f"等待确认 · {label}")
             elif status in ("ok", "parent", "error", "spec", "cancelled"):
-                self.chat.set_tool_activity("", False)
+                chat.set_tool_activity("", False)
                 tail = str(payload.get("message") or "")
                 verb = {"ok": "完成", "parent": "完成", "error": "失败",
                         "spec": "跳过", "cancelled": "已取消"}.get(status, "完成")
-                self.chat.add_trace(
+                chat.add_trace(
                     f"{verb} · {label}"
                     + (f" · {tail[:120]}" if tail else ""))
                 self._update_chat_metrics()
@@ -4059,7 +5182,9 @@ class MainWindow(QMainWindow):
     def _update_chat_metrics(self) -> None:
         """Harness 底栏：轮数 / 步数 / tok/s / 总 token / 缓存命中 / 上下文占比。"""
         turns = steps = 0
-        if self.persist and self.agent_db is not None and self.session_id:
+        secondary = self.chat is not getattr(self, "_default_chat", None)
+        if (self.persist and self.agent_db is not None and self.session_id
+                and not secondary):
             try:
                 turns = self.agent_db.count_user_messages(self.session_id)
                 steps = self.agent_db.count_session_steps(self.session_id)
@@ -4077,17 +5202,52 @@ class MainWindow(QMainWindow):
         ctx = min(100.0, (pt + ct) / 128000.0 * 100.0) if (pt + ct) else 0.0
         self.chat.set_stats(turns, steps, tok_s, pt + ct, cache_pct, ctx)
 
-    def toggle_left_panel(self) -> None:
-        panel = getattr(self, "left_panel", None)
+    def toggle_chat_panel(self, show: bool | None = None, save: bool = True) -> None:
+        """收起 / 展开右侧对话面板。
+
+        和左栏那些开关同一套手感：`show=True/False` 指定状态，不传就取反。
+        收起后地图吃满整行，右缘留一条通高的「对话」竖条点回来；
+        状态写进本地设置，下次打开保持。
+        """
+        panel = getattr(self, "chat_panel", None)
         if panel is None:
             return
-        panel.setVisible(not panel.isVisible())
-        self.set_status("已显示左侧工作区" if panel.isVisible() else "已隐藏左侧工作区")
+        want = (not panel.isVisible()) if show is None else bool(show)
+        panel.setVisible(want)
+        handle = getattr(self, "chat_handle", None)
+        if handle is not None:
+            handle.setVisible(want)
+        switch = getattr(self, "chat_switch", None)
+        if switch is not None:
+            switch.blockSignals(True)
+            switch.setChecked(want)
+            switch.blockSignals(False)
+        self._sync_min_window_width()
+        if save:
+            try:
+                cfg = load_cfg()
+                cfg["chat_panel_hidden"] = not want
+                save_cfg(cfg)
+            except Exception:      # noqa: BLE001
+                pass
+        if getattr(self, "st_msg", None) is not None:   # 构造期还没有状态栏
+            self.set_status("已展开对话面板" if want
+                            else "已收起对话面板，可通过顶栏「助手」开关展开")
 
+
+    def _take_thinking(self, uid: str) -> str:
+        """取走本轮累积的思考过程文本（对话里的卡片保留显示）。"""
+        card = self._live_thinking.pop(uid, None)
+        try:
+            return str(card.text()) if card is not None else ""
+        except Exception:
+            return ""
 
     def _finish_live_plan(self, uid: str, failed: bool = False,
                           cancelled: bool = False) -> None:
         card = self._live_plans.pop(uid, None)
+        # 思考卡已经显示在对话里，只是不再接受这一轮的后续追加
+        self._live_thinking.pop(uid, None)
         if card is not None:
             try:
                 if cancelled:
@@ -4117,13 +5277,24 @@ class MainWindow(QMainWindow):
         """
         question = str(clarify.get("question") or "需要确认一下：")
         options = [str(o) for o in (clarify.get("options") or []) if str(o).strip()]
+        # 同一个问题反复问 = 死循环（用户点了选项，又拿着同样的信息问一遍）。
+        # 第二遍还问得出，说明答案没被当回事：不再往对话里堆卡片，停下来讲清楚。
+        key = (question.strip(), tuple(o.strip() for o in options))
+        self._clarify_asked[key] = int(self._clarify_asked.get(key, 0)) + 1
+        if self._clarify_asked[key] > 2:
+            self._pending_clarify = None
+            self.set_status("等你补充信息")
+            self.chat.add_agent(
+                "这个问题已经问过两遍、答案也给了，还是回到同一问，先停在这里。"
+                "换个说法描述一下要做什么，或在左侧图层列表里点选要用的图层。")
+            return
         self._pending_clarify = {"question": question, "options": options,
                                  "origin": origin}
         self.chat.add_clarify(question, options, self._on_clarify_picked)
         msg = self._remember(origin, question, clarify={
             "question": question, "options": options,
             "state": "open", "chosen": None, "note": "",
-        })
+        }, thinking=str(res.get("thinking") or "") or None)
         if msg is not None:
             self._pending_clarify["message_id"] = msg.id
         self.set_status("需要你确认一下")
@@ -4155,27 +5326,44 @@ class MainWindow(QMainWindow):
         # 所以把「原始需求+ 刚才问的 + 用户的回答」拼成一条完整指令，
         # 并把结构化的澄清上下文一起交给规划器。
         if origin:
-            text = f"{origin}\n（对刚才的问题「{question}」，我的回答是：{option}）"
+            text = clarify_prompt(origin, question, option)
         else:
             text = option
         self._clarify_answer = {
             "question": question, "options": pending.get("options") or [],
-            "origin": origin, "answered": option,
+            "origin": origin, "answer": option, "answered": option,
         }
         # 界面只显示用户点的那个选项；发给模型的是拼好的完整上下文。
         # （on_send 内部会 add_user，这里别重复 add。）
         self.on_send(text, display=option)
 
-    def _on_plan_done(self, res: dict) -> None:
+    def _on_plan_done(self, res: dict, chat: "ChatPanel | None" = None) -> None:
+        chat = chat or self._chat_for_uid(str(res.get("_run_uid") or ""))
         self._exec_timer.stop()
-        self.chat.remove_typing()
-        self.chat.set_tool_activity("", False)
+        chat.remove_typing()
+        chat.set_tool_activity("", False)
         # 注意：这里不直接 _set_busy(False)——队列里可能还有别的任务，
         # busy 状态统一用_update_task_ui() 按调度器状态维护。
         user = res.get("user") or ""
         steps = res.get("steps") or []
         lines = res.get("lines") or []
         uid = str(res.get("_run_uid") or "")
+        # 思考过程已经以卡片形式显示在对话里了；这里取走文本，落库供重启回放。
+        thinking = self._take_thinking(uid)
+        res["thinking"] = thinking
+        actual_mode = str(res.get("mode") or "")
+        if actual_mode:
+            self._last_auto_mode = actual_mode
+            chat.show_mode(actual_mode, str(res.get("mode_reason") or ""))
+            try:
+                if self.platform is not None:
+                    self.platform.store.config.setdefault("ui", {})[
+                        "last_mode"] = actual_mode
+            except Exception:                   # noqa: BLE001
+                pass
+        else:
+            # 写算子等旁路没有走模式运行时，别把「正在判断…」留在输入框上。
+            chat.reset_mode()
         plan_state = None
         if uid:
             # 先把计划卡最终状态取下来，再 _finish_live_plan() 把它件 live 表里摘掉，
@@ -4187,8 +5375,9 @@ class MainWindow(QMainWindow):
                 except Exception:
                     plan_state = None
             self._finish_live_plan(
-                uid, failed=any(s.get("status") == "error" for s in steps),
+                uid, failed=any(s.get("status") in ("error", "failed") for s in steps),
                 cancelled=bool(res.get("cancelled")))
+        self._milestone_uids.discard(uid)
 
         # 把这次运行的步骤落库（可回放，
         self._record_run_steps(res, steps)
@@ -4211,10 +5400,11 @@ class MainWindow(QMainWindow):
             # 否则用户只看到一个代码弹窗，不知道这是回应他的哪个诉求。
             why = (res.get("reply") or "").strip()
             if why:
-                self.chat.add_agent(why)
+                chat.add_agent(why)
             if res.get("rerun"):
-                self.chat.add_agent(
-                    "现有工具库没有能直接完成这个任务的工具；模型决定新增一个工具，确认代码后会用它自动重跑原任务。")
+                chat.add_agent(
+                    "现有工具库没有能直接完成这个任务的工具；已生成一个新工具。"
+                    "请检查下面的代码，确认是否保存这个工具；保存后会自动用它重跑原任务。")
             self._handle_operator_gen(
                 res.get("op_gen") or {}, res.get("brief") or user,
                 group=res.get("group") or "", rerun=res.get("rerun") or "")
@@ -4223,15 +5413,15 @@ class MainWindow(QMainWindow):
         # 纯对话 澄清：直接回一句，不进步骤卡片
         if res.get("chat"):
             reply = res["chat"]
-            self.chat.add_agent(reply)
-            self._remember(user, reply)
+            chat.add_agent(reply)
+            self._remember(user, reply, thinking=thinking or None)
             self._refresh_planner_state(res.get("source"))
             return
 
         # 澄清：把问题 + 可点选项渲染出来，用户点一下就带答案重新规则
         clarify = res.get("clarify")
         if clarify:
-            self._show_clarify(clarify, user, res)
+            self._show_clarify(clarify, str(res.get("_origin") or user), res)
             return
 
         if not steps:
@@ -4251,31 +5441,57 @@ class MainWindow(QMainWindow):
             err = (res.get("llm_error") or "").strip()
             if err and res.get("source") != "llm" and err not in reply:
                 reply = f"（{err}）\n{reply}"
-            self.chat.add_agent(reply)
-            self._remember(user, reply)
+            chat.add_agent(reply)
+            self._remember(user, reply, thinking=thinking or None)
             self._refresh_planner_state(res.get("source"))
             return
         err = sum(1 for s in steps if s.get("status") == "error")
         head = f"执行了 {len(steps)} 步" + (f"，其中 {err} 步失败" if err else "，全部成功") + "。"
         body = "\n".join(f"{i + 1}. {l}" for i, l in enumerate(lines))
         text = res.get("reply") or ((res.get("note") + "\n" if res.get("note") else "") + head + "\n" + body)
-        self.chat.add_agent(text, steps)
-        self._remember(user, text, steps=steps, plan=plan_state)
+        chat.add_agent(text, steps)
+        self._remember(user, text, steps=steps, plan=plan_state,
+                       thinking=thinking or None)
 
-        created = [s["layer"] for s in steps if s.get("layer")]
+        changed = [s["layer"] for s in steps if s.get("layer")]
+        created = [s["layer"] for s in steps
+                   if s.get("layer") and not s.get("edited")]
         if created:
             acts = [(m["id"], self.store.get(m["id"])) for m in created]
             acts = [(lid, lay) for lid, lay in acts if lay is not None]
             if acts:
                 self._push_undo({"kind": "add", "lids": [lid for lid, _ in acts], "layers": acts})
-            self.current_layer = created[-1]["id"]
+        # 就地修改（修复/字段计算/投影…）：原图层被改了，旧数据进撤销栈，
+        # 地图的渲染缓存要丢掉，否则画面上还是老几何。
+        edits = self.store.take_edit_log()
+        if edits:
+            self._push_undo({"kind": "edit", "items": edits})
+            for it in edits:
+                self.map.drop_cache(it["id"])
+        if changed:
+            self.current_layer = changed[-1]["id"]
         self.refresh_layers()
         # highlight 算子只改 store 里的高亮集合，不产新图层 —— 
         # 这里把集合同步到地图，让用户真的看到高亮。
         self._sync_highlight_to_map()
-        if created:
-            self.map.fit_layer(created[-1]["id"])
+        located = self._sync_locate_to_map()
+        if changed:
+            self.map.fit_layer(changed[-1]["id"])
+        gdb_step = next((s for s in steps
+                         if s.get("tool") == "export_gdb"
+                         and (s.get("data") or {}).get("path")), None)
+        if gdb_step is not None:
+            gone = Path(gdb_step["data"]["path"])
+            self.set_status(f"已导出 {gdb_step['data'].get('count', 1)} 个图层 → {gone.name}")
+        elif created:
             self.set_status(f"完成 {len(steps)} 步，生成 {len(created)} 个图层")
+        elif edits:
+            self.set_status(f"完成 {len(steps)} 步，就地修改「{edits[-1]['name']}」"
+                            "（可撤销）")
+        elif changed:
+            self.set_status(f"完成 {len(steps)} 步，更新 {len(changed)} 个图层")
+        elif located:
+            self.set_status(f"已定位到 {located}")
         else:
             n = self.map.highlight_set_count()
             if n:
@@ -4284,6 +5500,7 @@ class MainWindow(QMainWindow):
                 self.set_status(f"完成 {len(steps)} 步")
         self._refresh_planner_state(res.get("source"))
         self._update_chat_metrics()
+        self._run_chats.pop(uid, None)
 
     def _sync_highlight_to_map(self) -> None:
         """把 store 里的高亮集合同步到地图视图。"""
@@ -4294,6 +5511,31 @@ class MainWindow(QMainWindow):
                     self.map.set_highlight_set(lid, idx, color)
         except Exception:
             pass
+
+    def _sync_locate_to_map(self) -> str:
+        """把 store 里的地名定位同步到地图：插标记（必要时把视图移过去）。
+
+        只在**本次运行真的定位过**（locate_seq 变了）时移动视图，否则用户
+        手动平移缩放后，下一轮随便什么操作都会把视图拽回去。
+        返回定位到的地名（给状态栏用）；没定位就返回空串。
+        """
+        info = getattr(self.store, "locate", None)
+        try:
+            seq = int(getattr(self.store, "locate_seq", 0) or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        fresh = bool(info) and seq != int(getattr(self, "_locate_seq", 0) or 0)
+        try:
+            self.map.set_locate(info)
+            if fresh:
+                self.map.focus_locate()
+        except Exception:
+            return ""
+        if seq:
+            self._locate_seq = seq
+        if not info:
+            return ""
+        return str(info.get("hierarchy") or info.get("name") or "")
 
     def _record_run_steps(self, res: dict, steps: list[dict]) -> None:
         """把这次运行的步骤写进 DB（steps 表 + step.finished 事件）。
@@ -4319,13 +5561,15 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _on_plan_failed(self, msg: str) -> None:
+    def _on_plan_failed(self, msg: str, chat: "ChatPanel | None" = None) -> None:
+        chat = chat or self.chat
         self._exec_timer.stop()
-        self.chat.remove_typing()
-        self.chat.set_tool_activity("", False)
+        chat.remove_typing()
+        chat.set_tool_activity("", False)
         uid = self._active_plan_uid
         if uid:
             card = self._live_plans.pop(uid, None)
+            self._live_thinking.pop(uid, None)
             if card is not None:
                 try:
                     card.fail(msg)
@@ -4333,8 +5577,11 @@ class MainWindow(QMainWindow):
                     pass
             self._active_plan_uid = ""
         self._set_busy(False)
-        self.chat.add_agent(f"执行出错：{msg}")
+        chat.add_agent(f"执行出错：{msg}")
         self.set_status("出错")
+        for _uid, _panel in list(self._run_chats.items()):
+            if _panel is chat:
+                self._run_chats.pop(_uid, None)
 
     # ================================================================== 其它动作
     def locate_layer(self, layer_id: str) -> None:
@@ -4436,13 +5683,15 @@ class MainWindow(QMainWindow):
         if fmt is None:
             menu = QMenu(self)
             for label, f in (("GeoJSON (.geojson)", "geojson"), ("GeoPackage (.gpkg)", "gpkg"),
+                             ("Esri FileGDB (.gdb)", "gdb"),
                              ("Shapefile (.zip)", "shp"), ("CSV 属性表 (.csv)", "csv")):
                 menu.addAction(label, lambda _=False, ff=f: self.export_layer(layer_id, ff))
             menu.exec(self.map.mapToGlobal(self.map.rect().center()))
             return
         fmt = str(fmt or "").lstrip(".").lower()
-        fmt = {"chip": "shp", "zip": "shp"}.get(fmt, fmt)
-        ext = {"geojson": ".geojson", "gpkg": ".gpkg", "shp": ".zip", "csv": ".csv"}.get(fmt)
+        fmt = {"chip": "shp", "zip": "shp", "filegdb": "gdb"}.get(fmt, fmt)
+        ext = {"geojson": ".geojson", "gpkg": ".gpkg", "gdb": ".gdb",
+               "shp": ".zip", "csv": ".csv"}.get(fmt)
         if ext is None:
             return
         default = str(Path.home() / f"{lay.name}{ext}")
@@ -4469,6 +5718,20 @@ class MainWindow(QMainWindow):
         self.set_status(f"已导出 {path.name}")
         QMessageBox.information(self, "导出完成", f"已保存到：\n{path}")
 
+    def open_in_explorer(self, path: str) -> None:
+        """在资源管理器里定位导出结果（.gdb 是文件夹，直接打开它）。"""
+        p = Path(str(path or "")).expanduser()
+        try:
+            if p.is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+            elif p.exists():
+                # /select, 会选中文件本身，比只打开目录更好找
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            elif p.parent.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.parent)))
+        except Exception:      # noqa: BLE001
+            pass
+
     def open_flow_design(self) -> None:
         """顶栏「流程设计」：可视化编排矢量数据处理流程（也支持 Agent 自动搭图）。"""
         dlg = FlowDesignDialog(self, store=self.store, planner=self.planner, win=self)
@@ -4484,13 +5747,20 @@ class MainWindow(QMainWindow):
         ``tab`` 指定打开时停在哪一页（"模型" / "记忆" …）—— 记忆按钮虽然从顶栏
         拿掉了，但 `open_memory_panel` 之类的旧入口还能直接跳到对应页。
         """
-        dlg = AgentSettingsDialog(self, memory=self.memory, tab=tab)
+        dlg = AgentSettingsDialog(self, memory=self.memory, tab=tab,
+                                  platform=self.platform)
         # 设置里删掉 / 停用工具后，左栏工具库要立刻跟着变；不用用户关掉窗口再刷新。
         dlg.tools_changed.connect(self._apply_tool_settings)
         accepted = dlg.exec() == QDialog.Accepted
         if accepted:
             # 模型页可能改过接口；顶栏虽然不再有状态胶囊，聊天区标题那行要跟着刷新。
             self._refresh_planner_state()
+            if self.platform is not None:
+                try:
+                    self.platform.reload()
+                except Exception:
+                    pass
+            self.chat.reset_mode()
             self._apply_render_backend()
             self._apply_low_memory()
             if dlg.new_tool_requested:
@@ -4561,17 +5831,20 @@ class MainWindow(QMainWindow):
 
     def _remember(self, user: str, reply: str, *, steps: list[dict] | None = None,
                   plan: dict | None = None,
-                  clarify: dict | None = None) -> Message | None:
+                  clarify: dict | None = None,
+                  thinking: str | None = None) -> Message | None:
         """记下这一轮对话：内存 history 给模型，SQLite 给下次启动。
 
         ``plan`` / ``clarify`` 是结构化卡片数据，作为 assistant 消息的 part
         与文本一起落库；重启时由 `_restore_chat()` 按原顺序重建成卡片。
+        ``thinking`` 只落库给界面回放，**不进** history —— 思考过程再喂回
+        模型只会浪费上下文，还会让它跟着自己的旧思路打转。
         只传文本的旧调用行为不变。
         """
         if user:
-            self.history.append({"role": "user", "count": user})
+            self.history.append({"role": "user", "content": user})
         if reply:
-            self.history.append({"role": "assistant", "count": reply})
+            self.history.append({"role": "assistant", "content": reply})
         if len(self.history) > 20:
             del self.history[:-20]
         out: Message | None = None
@@ -4580,6 +5853,8 @@ class MainWindow(QMainWindow):
                 if user:
                     self.agent_db.append_text(self.session_id, "user", user)
                 parts: list[Part] = []
+                if thinking:
+                    parts.append(Part(type="thinking", content={"text": thinking}))
                 if plan:
                     parts.append(Part(type="plan", content=plan))
                 if reply:

@@ -14,8 +14,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from app.mentions import (ambiguity_question, mentions_note, not_found_note,
-                          parse_mentions, resolve_mentions, strip_mentions)
+from app.mentions import (ambiguity_question, apply_choice, mentions_note,
+                          not_found_note, parse_mentions, resolve_mentions,
+                          strip_mentions)
 
 app = QApplication.instance() or QApplication([])
 fails: list[str] = []
@@ -97,6 +98,27 @@ q = ambiguity_question(ms)
 check("有澄清问题", q is not None, True)
 check("问题提到原名", "小" in q["question"], True)
 check("选项是两个图层", sorted(q["options"]), ["小区", "小区_合并"])
+
+print("[5b] 用户点了选项 → 拿答案把歧义落定（不然会一直问同一个问题）")
+ms = resolve_mentions(parse_mentions("@小 做缓冲区"), store)
+check("先是有歧义", ambiguity_question(ms) is not None, True)
+check("认不出不相干的话", apply_choice(ms, "不用了"), 0)
+check("还是歧义", ambiguity_question(ms) is not None, True)
+check("点「小区_合并」能落定", apply_choice(ms, "小区_合并"), 1)
+check("落到 l2", ms[0].layer_id, "l2")
+check("不再是歧义", ambiguity_question(ms), None)
+# 「小区」和「小区_合并」互相包含：只给「小区」也是唯一精确命中，能落定
+ms = resolve_mentions(parse_mentions("@小 做缓冲区"), store)
+check("点「小区」也能落定", apply_choice(ms, "小区"), 1)
+check("落到 l1", ms[0].layer_id, "l1")
+# 长路径名（GDB 子表）：选项是真实全名，答案里带着它也要认出来
+LONG = "上塘_墓地（骨灰堂）项目_林地审批数据库_20261022/上塘_墓地（骨灰堂）项目_红线_20261022"
+store2 = FakeStore([FakeLayer("g1", LONG),
+                    FakeLayer("g2", LONG.replace("_红线_", "_项目红线_"))])
+ms = resolve_mentions(parse_mentions("@上塘_墓地（骨灰堂） 把红线加进来"), store2)
+check("长名字有歧义", ambiguity_question(ms) is not None, True)
+check("用全名回答能落定", apply_choice(ms, LONG), 1)
+check("落到 g1", ms[0].layer_id, "g1")
 
 print("[6] 找不到 → 说清楚")
 ms = resolve_mentions(parse_mentions("@不存在"), store)

@@ -58,7 +58,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QPolygonF, QTransform)
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.layer_style import SOFT_OPS, resolve_vector_style, style_signature
 
@@ -78,6 +78,8 @@ PAN_RERENDER_RATIO = 0.3     # 平移超过视口的这个比例就重绘，避�
 #: 小幅拖拽永远等不到，右/下就留下一圈空边。所以再加一个绝对上限：
 #: 「露出的空白边超过这么多像素就重绘」，两者取小。
 PAN_RERENDER_PX = 72
+VECTOR_PAN_PADDING = 96     # 大矢量视图多画一圈，短距离平移直接复用完整帧
+LABEL_NAV_IDLE_MS = 110
 
 # 简化容差：QGIS 的 QgsSimplifyMethod 用「像素」为单位，这里取 0.8 像素。
 SIMPLIFY_PX = 0.8
@@ -127,6 +129,10 @@ STREAM_PROGRESS_SMALL_PIXELS = 1_500_000
 # 1px 点才是正确的制图表达（和 QGIS 在小比例尺下的 marker 密度观感一致）。
 POINT_DOT_THRESHOLD = 80_000
 
+#: 地名定位标记的默认视野（度）。0.04° ≈ 4.4 km × 4.0 km，刚好能看清
+#: 「这个点在哪个路口附近」，又不至于只剩一片空白。
+LOCATE_SPAN = 0.04
+
 # --- 源文件图层的整层粗路径缓存（宽视野 LOD）-------------------------------
 # shapefile / GPKG 没有空间索引：视口一旦盖住整个图层（省域、跨市），
 # `iter_bbox()` 每次都要把文件从头读一遍。实测 47 万条道路的整层读取
@@ -139,7 +145,9 @@ LOD_MIN_MPP = 45.0           # 每像素地面米数达到这个值就切到整�
 LOD_TOL = LOD_MIN_MPP * SIMPLIFY_PX / 111320.0   # 建缓存用的经纬度容差（度）
 LOD_MIN_FEATURES = 40_000    # 少于这么多要素的源文件层不值得建缓存（读一次本来也快）
 LOD_READ_BATCH = 8192        # 建缓存时每次读多少要素
-LOD_MAX_VERTS = 4_000_000    # 缓存顶点上限（QPainterPath 每顶点约 24 字节）：超了就放弃
+LOD_CACHE_BYTES = 64 * 1024 * 1024
+LOD_BYTES_PER_VERTEX = 32   # 包括 QPainterPath 元素及容器分配余量
+LOD_MAX_VERTS = LOD_CACHE_BYTES // LOD_BYTES_PER_VERTEX
 
 # 并行图层 job（QgsMapRendererParallelJob）。单图层 5M 没有收益，但多图层
 # 时每层各画各的 QImage；`GIS_AGENT_PARALLEL_LAYERS=0` 可退回串行对照。
@@ -362,12 +370,13 @@ class _RenderSet:
 
     __slots__ = ("tol", "rect", "nfeat",
                  "poly_paths", "poly_bounds", "line_paths", "line_bounds",
-                 "dot_xy", "dots", "points", "point_bounds", "built", "used")
+                 "dot_xy", "dots", "points", "point_bounds", "built", "used", "lod_bytes")
 
     def __init__(self, tol: float = 0.0, rect: tuple | None = None) -> None:
         self.tol = tol            # 实际使用的简化容差（度）
         self.rect = rect          # 构建时覆盖的经纬度范围 (x0,y0,x1,y1)
         self.nfeat = 0
+        self.lod_bytes = 0
         self.poly_paths: list = []      # 批量合并后的面路径
         self.poly_bounds: list = []     # 每条路径的世界坐标包围盒
         self.line_paths: list = []
@@ -1149,6 +1158,8 @@ class MapView(QWidget):
         self.setMinimumSize(320, 240)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
 
+        self.digitizer = None
+        self._import_prompt = None
         self.layers: list = []
         self.visible: dict[str, bool] = {}
         self.scale = 4000.0
@@ -1166,6 +1177,9 @@ class MapView(QWidget):
         self._sel_layer: str | None = None      # 框选的目标图层，由主窗口同步过来
         self._band: tuple | None = None         # 正在拖的选框（屏幕坐标）
         self._hl: tuple | None = None           # 持久高亮（属性表点行），和点击拾取分开
+        #: 地名定位标记：{lng, lat, label, span}。只画一个点，不是图层，
+        #: 所以图层面板里不会多出「地名_某某」。
+        self._locate: dict | None = None
         #: 算子高亮：{图层 id: (要素下标数组, 颜色)}。和 _hl 分开画，
         #: 因为 _hl 是「正在看的单个要素」，这个是「一批被高亮的要素」。
         self._hl_set: dict[str, tuple[np.ndarray, str]] = {}
@@ -1235,6 +1249,11 @@ class MapView(QWidget):
         #: 图层 id → {"field","sig","rect","xy","texts"}。按视口抽样缓存：
         #: 平移/缩放离开缓存范围才重取；重取在独立线程里做，不卡界面。
         self._labels: dict[str, dict] = {}
+        self._label_overlay = None
+        self._label_overlay_key = None
+        self._label_overlay_revision = 0
+        self._label_nav_timer = QTimer(self, singleShot=True, interval=LABEL_NAV_IDLE_MS)
+        self._label_nav_timer.timeout.connect(self.update)
         self._labels_pending: set[str] = set()
         #: 图层 id → 世代号：旧任务的结果回来时按它丢弃
         self._labels_gen: dict[str, int] = {}
@@ -1607,11 +1626,23 @@ class MapView(QWidget):
         c = self._cache.get(lid)
         if c is None or c.provider is not provider:
             return                  # 图层删了，或者换了数据源
-        if payload is None:
+        if self._low_memory:
             c.lod_state = ""
             return
+        if payload is None:
+            c.lod_state = "uncached"
+            return
         poly_paths, poly_bounds, line_paths, line_bounds, points, point_bounds, nfeat = payload
+        vertices = (sum(path.elementCount() for path in poly_paths)
+                    + sum(path.elementCount() for path in line_paths))
+        cost = vertices * LOD_BYTES_PER_VERTEX + len(points) * 96
+        occupied = sum(snapshot.lod_bytes for cache in self._cache.values() if cache is not c
+                       for snapshot in cache.sets)
+        if occupied + cost > LOD_CACHE_BYTES:
+            c.lod_state = "uncached"
+            return
         s = _RenderSet(tol, rect)
+        s.lod_bytes = cost
         s.poly_paths = poly_paths
         s.poly_bounds = poly_bounds
         s.line_paths = line_paths
@@ -1634,6 +1665,7 @@ class MapView(QWidget):
     def set_layers(self, layers: list) -> None:
         had = bool(self.layers)
         self.layers = layers
+        self._sync_import_prompt()
         # 栅格和矢量分流：栅格**不**建 _LayerCache，于是矢量那套
         # 「渲染集 / 构建分片 / 视口筛要素」全部天然跳过它（它们的循环都
         # 以 `_cache.get(id) is None` 开头）。这条分界线是两条管线的接缝。
@@ -1885,7 +1917,10 @@ class MapView(QWidget):
         self.scale = float(min(max(self.scale * factor, 40.0), 6e7))
         self.tx = float(px - wx * self.scale)
         self.ty = float(py - wy * self.scale)
-        self._invalidate_frame()
+        self._label_nav_timer.start()
+        # 大矢量层在手势中复用旧图；停下后尽快出新比例尺的帧。
+        delay = LABEL_NAV_IDLE_MS if self._vector_pan_padding() else None
+        self._invalidate_frame(delay)
         self._kick_build()
         self.viewChanged.emit()
         self.update()
@@ -1905,6 +1940,7 @@ class MapView(QWidget):
                 and abs(x - float(self.tx)) <= 1e-9
                 and abs(y - float(self.ty)) <= 1e-9):
             return
+        self._label_nav_timer.start()
         self.scale = s
         self.tx = x
         self.ty = y
@@ -1940,42 +1976,49 @@ class MapView(QWidget):
             self._render_timer.stop()
         self._render_timer.start(delay)
 
+    def _viewport(self) -> tuple:
+        return (self.scale, self.tx, self.ty, self.width(), self.height())
+
+    @staticmethod
+    def _view_covers(frame: tuple, view: tuple) -> bool:
+        if frame[0] != view[0]:
+            return False
+        dx, dy = frame[1] - view[1], frame[2] - view[2]
+        return 0 <= dx <= frame[3] - view[3] and 0 <= dy <= frame[4] - view[4]
+
     def _frame_usable(self) -> bool:
-        if self._frame is None or self._frame_view is None:
-            return False
-        if self._frame_sig != self._scene_sig():
-            return False
-        _, _, _, w, h = self._frame_view
-        return w == self.width() and h == self.height()
+        return (self._frame is not None and self._frame_view is not None
+                and self._frame_sig == self._scene_sig()
+                and self._view_covers(self._frame_view, self._viewport()))
+
+    def _vector_pan_padding(self) -> int:
+        """仅为完全按范围绘制的流式矢量层保留平移余量。"""
+        if self._low_memory or any(self.visible.get(lay.id, True) for lay in self._raster_layers):
+            return 0
+        caches = [self._cache.get(lay.id) for lay in self._vec_layers
+                  if self.visible.get(lay.id, True)]
+        if not caches or not all(c is not None and c.stream and not c.bounds_pending
+                                 and not c.bounds_failed for c in caches):
+            return 0
+        return min(VECTOR_PAN_PADDING, self.width() // 10, self.height() // 8)
 
     def _pan_gap_too_wide(self) -> bool:
-        """拖拽中要不要重新渲染：判据是「露出的空白边有多宽」。
-
-        平移期间画面是把整帧当位图偏移贴上去的（`paintEvent`），偏移多少就露多少
-        空白。所以阈值按**像素**算，而不是只按视口比例：900 px 宽的窗口用
-        `0.3 × 视口 = 270 px` 做阈值的话，小幅拖拽永远等不到重绘，右/下就留一圈
-        空边。这里取 `min(视口 × 比例, PAN_RERENDER_PX)`，大窗口下也能在几十像素内
-        补齐；小窗口下比例阈值本来就更严格，行为不变。
-        """
+        """已有帧随地图移动，只在露出足够宽的边缘后补绘。"""
         if self._frame_view is None:
             return False
-        w_gap = min(self.width() * PAN_RERENDER_RATIO, PAN_RERENDER_PX)
-        h_gap = min(self.height() * PAN_RERENDER_RATIO, PAN_RERENDER_PX)
-        return (abs(self.tx - self._frame_view[1]) > w_gap
-                or abs(self.ty - self._frame_view[2]) > h_gap)
+        scale, tx, ty, w, h = self._frame_view
+        ratio = self.scale / scale
+        left, top = self.tx - ratio * tx, self.ty - ratio * ty
+        x_gap = max(left, self.width() - (left + ratio * w))
+        y_gap = max(top, self.height() - (top + ratio * h))
+        return (x_gap > min(self.width() * PAN_RERENDER_RATIO, PAN_RERENDER_PX)
+                or y_gap > min(self.height() * PAN_RERENDER_RATIO, PAN_RERENDER_PX))
 
     def _end_pan(self) -> None:
-        """拖拽结束：不管移了几个像素，都按新视口重画一次。
-
-        拖拽中为了跟手只做位图偏移，边缘会留下空白；松手后人不再动，
-        正是补齐的最好时机。不加这条，小幅拖拽（没到重绘阈值）会一直留着空边，
-        直到下一次缩放才消失。
-        """
-        if self._frame_view is None:
+        """拖动结束，缓冲范围已覆盖新视口时直接复用。"""
+        if self._frame_view is None or self._frame_usable():
             return
-        if (abs(self.tx - self._frame_view[1]) >= 0.5
-                or abs(self.ty - self._frame_view[2]) >= 0.5
-                or abs(self.scale - self._frame_view[0]) > 1e-9):
+        if self._frame_view[:3] != self._viewport()[:3]:
             self._invalidate_frame(0)
 
     def _render_frame(self) -> None:
@@ -2017,7 +2060,8 @@ class MapView(QWidget):
                 self._ensure_bounds_async(lay, c)
                 self._maybe_start_lod(lay, c)
         self._kick_build()
-        snapshot = self._make_snapshot()
+        padding = self._vector_pan_padding()
+        snapshot = self._make_snapshot(padding) if padding else self._make_snapshot()
         if snapshot is None:
             # 三种「没有东西可画」要区别对待：
             # · 还有可见矢量图层，几何正在构建 → 继续显示旧帧，别闪白；
@@ -2045,7 +2089,7 @@ class MapView(QWidget):
         self._epoch += 1
         epoch = self._epoch
         dpr = self._device_pixel_ratio()
-        view_now = (self.scale, self.tx, self.ty, self.width(), self.height())
+        view_now = (self.scale, snapshot["tx"], snapshot["ty"], snapshot["w"], snapshot["h"])
         jobs: list[_LayerJob] = []
         reuse: dict[str, QImage] = {}
         for snap in snapshot["layers"]:
@@ -2084,11 +2128,9 @@ class MapView(QWidget):
         self._layer_imgs = kept
         for lid in reuse:
             self._layer_views[lid] = view_now
-        job = _RenderJob(epoch, jobs, self._scene_sig(),
-                         (self.scale, self.tx, self.ty, self.width(), self.height()),
-                         self._view_world_rect(),
-                         self.width(), self.height(), dpr,
-                         self.scale, self.tx, self.ty, self.mpp())
+        job = _RenderJob(epoch, jobs, self._scene_sig(), view_now,
+                         snapshot["view"], snapshot["w"], snapshot["h"], dpr,
+                         self.scale, snapshot["tx"], snapshot["ty"], self.mpp())
         self._job = job
         self._rendered_geo_rev = self._geo_rev
         # 提交给常驻渲染线程：队列只保留最新一次，不会堆积成「管线堵住」
@@ -2235,8 +2277,8 @@ class MapView(QWidget):
         if self.width() < 10 or self.height() < 10:
             return
         dpr = self._device_pixel_ratio()
-        w = max(1, int(self.width() * dpr))
-        h = max(1, int(self.height() * dpr))
+        w = max(1, int(view[3] * dpr))
+        h = max(1, int(view[4] * dpr))
         # 自下而上叠：`self.layers` 的顺序就是面板顺序（最后一个压在最上面）。
         # 栅格和矢量混在同一个列表里，这样把一张栅格拖到矢量上面才真的有效果。
         items = []
@@ -2261,9 +2303,7 @@ class MapView(QWidget):
         """合成线程完成：校验世代/视口后整体替换当前帧。"""
         if job.epoch != self._epoch:
             return
-        view_now = (float(self.scale), float(self.tx), float(self.ty),
-                    self.width(), self.height())
-        if tuple(job.view) != view_now:
+        if not self._view_covers(job.view, self._viewport()):
             return
         if img is None or img.isNull():
             return
@@ -2455,7 +2495,7 @@ class MapView(QWidget):
         frac = min(1.0, need_area / area)
         return total * frac >= POINT_DOT_THRESHOLD
 
-    def _make_snapshot(self) -> dict | None:
+    def _make_snapshot(self, padding: int = 0) -> dict | None:
         """拍下渲染所需的数据快照（每个图层一份）。
 
         只拷贝「列表引用 + 长度」：列表元素（QPainterPath / bbox）一旦创建就不再修改，
@@ -2483,7 +2523,7 @@ class MapView(QWidget):
                     continue
                 # 否则只传屏幕 bbox，渲染线程自己让 provider 读窗口。
                 # 内存里没有整层 geoms/bounds，这是「provider 模式」的关键。
-                need = self._view_need(c)
+                need = self._view_need(c, padding)
                 if need is None:
                     continue
                 layers.append({
@@ -2502,7 +2542,7 @@ class MapView(QWidget):
                 # 工作线程按块取几何、简化、建路径、立即画，路径不进缓存。
                 if c.geoms is None or c.bounds is None:
                     continue
-                need = self._view_need(c)
+                need = self._view_need(c, padding)
                 if need is None:
                     continue
                 idx = self._select_indices(c, self._pad_region(need, 1.02))
@@ -2528,10 +2568,10 @@ class MapView(QWidget):
             return None
         return {
             "layers": layers,
-            "scale": self.scale, "tx": self.tx, "ty": self.ty,
-            "w": self.width(), "h": self.height(),
+            "scale": self.scale, "tx": self.tx + padding, "ty": self.ty + padding,
+            "w": self.width() + 2 * padding, "h": self.height() + 2 * padding,
             "dpr": self.devicePixelRatioF() or 1.0,
-            "view": self._view_world_rect(),
+            "view": self._view_world_rect(padding),
             "mpp": self.mpp(),
         }
 
@@ -2636,9 +2676,9 @@ class MapView(QWidget):
         except Exception:
             c.types = None
 
-    def _view_lonlat_rect(self) -> tuple[float, float, float, float]:
+    def _view_lonlat_rect(self, padding: int = 0) -> tuple[float, float, float, float]:
         """当前视口的经纬度范围。"""
-        wx0, wy0, wx1, wy1 = self._view_world_rect()
+        wx0, wy0, wx1, wy1 = self._view_world_rect(padding)
         lon0, lat0 = unproject(wx0, wy0)
         lon1, lat1 = unproject(wx1, wy1)
         return (min(lon0, lon1), min(lat0, lat1), max(lon0, lon1), max(lat0, lat1))
@@ -2660,13 +2700,13 @@ class MapView(QWidget):
         return (max(rect[0], ext[0]), max(rect[1], ext[1]),
                 min(rect[2], ext[2]), min(rect[3], ext[3]))
 
-    def _view_need(self, c: _LayerCache) -> tuple | None:
+    def _view_need(self, c: _LayerCache, padding: int = 0) -> tuple | None:
         """当前视口里「可能真的有要素」的范围 = 视口 ∩ 图层范围。
 
         必须裁剪：视口常常比图层本身大（省域视图下四周留白）,
         拿未裁剪的视口去判「渲染集覆盖够不够」，永远判不够 —— 会无限重建。
         """
-        r = self._view_lonlat_rect()
+        r = self._view_lonlat_rect(padding)
         ext = c.extent
         if ext is None:
             return r
@@ -3148,7 +3188,7 @@ class MapView(QWidget):
             by1[valid] = np.maximum.reduceat(ys_all, starts)
         bx0l, bx1l, by0l, by1l = bx0.tolist(), bx1.tolist(), by0.tolist(), by1.tolist()
 
-        path = QPainterPath()
+        path = self._poly_path()
         bb = [1e9, 1e9, -1e9, -1e9]
         nf = 0
         nv = 0
@@ -3182,7 +3222,7 @@ class MapView(QWidget):
                 if bb[0] <= bb[2]:
                     job.spoly_paths.append(path)
                     job.spoly_bounds.append(bb)
-                path = QPainterPath()
+                path = self._poly_path()
                 bb = [1e9, 1e9, -1e9, -1e9]
                 nf = 0
                 nv = 0
@@ -3301,7 +3341,7 @@ class MapView(QWidget):
         """把一个要素转成世界坐标路径 + 包围盒（逐要素兜底用）。"""
         gt = geom.geom_type
         if gt in ("Polygon", "MultiPolygon"):
-            path = QPainterPath()
+            path = self._poly_path()
             bb = [1e9, 1e9, -1e9, -1e9]
             parts = [geom] if gt == "Polygon" else list(geom.geoms)
             for poly in parts:
@@ -3371,7 +3411,7 @@ class MapView(QWidget):
         """shapely 几何 → 世界坐标 QPainterPath（点要素返回 None，由调用方画圆）。"""
         if geom is None or geom.is_empty:
             return None
-        path = QPainterPath()
+        path = self._poly_path()
         gt = geom.geom_type
         if gt == "Polygon":
             self._add_ring(path, geom.exterior.coords, True)
@@ -3403,6 +3443,22 @@ class MapView(QWidget):
                 path.lineTo(x, y)
         if close:
             path.closeSubpath()
+
+    @staticmethod
+    def _poly_path() -> QPainterPath:
+        """面要素路径：用「非零绕数」填充，而不是 Qt 默认的奇偶填充。
+
+        批量构建（`BATCH_FEATURES` / `BATCH_VERTS`）会把最多 256 个要素塞进
+        同一条 QPainterPath 一起 `drawPath`。Qt 默认的奇偶规则按「穿过几条边」
+        判断内外，两块**互相重叠**的宗地会让重叠区穿过偶数条边 → 被判成洞：
+        地籍/国土数据里共边、接边、重复入库太常见，放大后就出现「有的面是
+        实心、有的面空心」甚至一整块面消失。非零绕数按环的方向累加，同向重叠
+        只会更实心；标准方向（外环与洞方向相反，OGC/ArcGIS 导出的数据都是）
+        的洞依然正确。
+        """
+        p = QPainterPath()
+        p.setFillRule(Qt.WindingFill)
+        return p
 
     # ------------------------------------------------------------------ 交互
     def mousePressEvent(self, e):  # noqa: N802
@@ -3467,6 +3523,7 @@ class MapView(QWidget):
             self._drag_from = None
             self.setCursor(Qt.ArrowCursor)
             self._end_pan()
+            self.update()
             if self._drag_moved < 4:
                 hit = self._hit_test(e.position().x(), e.position().y())
                 if hit is None and self._sel:
@@ -3603,6 +3660,96 @@ class MapView(QWidget):
             w = h = 400.0 / max(self.scale, 1e-9)
         self.fit_bounds(b[0] - w * pad, b[1] - h * pad, b[2] + w * pad, b[3] + h * pad)
 
+    # ---- 地名定位：一个临时标记，不是图层
+    def enable_import_prompt(self, open_dialog) -> None:
+        prompt = QFrame(self)
+        prompt.setObjectName("mapStart")
+        box = QVBoxLayout(prompt)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(9)
+        title = QLabel("添加第一个图层")
+        title.setObjectName("mapStartTitle")
+        box.addWidget(title, 0, Qt.AlignCenter)
+        hint = QLabel("将空间数据文件或 .gdb 文件夹拖到窗口中")
+        box.addWidget(hint, 0, Qt.AlignCenter)
+        button = QPushButton("选择数据…")
+        button.setObjectName("importPrimary")
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(lambda: open_dialog())
+        box.addWidget(button, 0, Qt.AlignCenter)
+        layout = QVBoxLayout(self)
+        layout.addWidget(prompt, 0, Qt.AlignCenter)
+        self._import_prompt = prompt
+        self._sync_import_prompt()
+
+    def _sync_import_prompt(self) -> None:
+        if self._import_prompt is not None:
+            self._import_prompt.setVisible(not self.layers and not self._locate)
+
+    def set_locate(self, info: dict | None) -> None:
+        """记住要标出来的位置并重画。传 None 就是去掉标记。"""
+        if not info:
+            if self._locate is None:
+                return
+            self._locate = None
+            self._sync_import_prompt()
+            self.update()
+            return
+        try:
+            lng = float(info.get("lng"))
+            lat = float(info.get("lat"))
+        except (TypeError, ValueError):
+            return
+        try:
+            span = float(info.get("span") or LOCATE_SPAN)
+        except (TypeError, ValueError):
+            span = LOCATE_SPAN
+        self._locate = {
+            "lng": lng, "lat": lat,
+            "label": str(info.get("label") or info.get("name") or ""),
+            "hierarchy": str(info.get("hierarchy") or ""),
+            "span": max(span, 0.002),
+        }
+        self._sync_import_prompt()
+        self.update()
+
+    def locate_info(self) -> dict | None:
+        """当前的定位标记（测试与状态栏用）。"""
+        return dict(self._locate) if self._locate else None
+
+    def clear_locate(self) -> None:
+        self.set_locate(None)
+
+    def focus_locate(self, info: dict | None = None) -> None:
+        """把视图移到定位点正中：按 span 见方缩放，不依赖任何图层。"""
+        info = info or self._locate
+        if not info:
+            return
+        if self.width() <= 1 or self.height() <= 1:
+            # 窗口还没布局好（刚启动就定位）：等一帧再算，否则按 0 尺寸算出
+            # 一个离谱的比例尺，点会跑到屏幕外。
+            QTimer.singleShot(0, lambda i=info: self.focus_locate(i))
+            return
+        try:
+            lng = float(info["lng"])
+            lat = float(info["lat"])
+            span = float(info.get("span") or LOCATE_SPAN)
+        except (KeyError, TypeError, ValueError):
+            return
+        half = max(span, 0.002) / 2.0
+        lon0, lat0 = lng - half, lat - half
+        lon1, lat1 = lng + half, lat + half
+        # 视口是长方形，按宽高比把范围撑成同一个比例，点才会落在正中
+        cw = max(lon1 - lon0, 1e-9)
+        ch = max(lat1 - lat0, 1e-9)
+        ar = (self.width() or 1) / float(self.height() or 1)
+        if cw / ch < ar:
+            cw = ch * ar
+        else:
+            ch = cw / ar
+        self.fit_bounds(lng - cw / 2, lat - ch / 2, lng + cw / 2, lat + ch / 2,
+                        pad=0.0)
+
     def _select_rect(self, band: tuple) -> None:
         """框选：先用 bbox 粗筛，候选不多时再用 shapely 精确判断相交。"""
         lid = self._sel_layer or self._top_visible_lid()
@@ -3725,7 +3872,7 @@ class MapView(QWidget):
             p.translate(-tx0, -ty0)
             p.drawPixmap(0, 0, self._frame)
             p.restore()
-        elif not self.layers:
+        elif not self.layers and not self._locate and self._import_prompt is None:
             p.setPen(QColor("#8d897e"))
             p.setFont(QFont("Microsoft YaHei UI", 11))
             p.drawText(rect.adjusted(0, -18, 0, -18), Qt.AlignCenter, "还没有数据")
@@ -3733,7 +3880,7 @@ class MapView(QWidget):
             p.setPen(QColor("#a9a396"))
             p.drawText(rect.adjusted(0, 18, 0, 18), Qt.AlignCenter,
                        "拖入 Shapefile / GeoJSON / GeoTIFF，或点左栏的导入区")
-        else:
+        elif self.layers:
             # 图层已载入但几何还在构建：给出明确提示，而不是一片空白
             p.setPen(QColor("#8d897e"))
             p.setFont(QFont("Microsoft YaHei UI", 10))
@@ -3748,8 +3895,53 @@ class MapView(QWidget):
         self._draw_selection(p)
         self._draw_highlight_set(p)
         self._draw_highlight(p)
+        self._draw_locate(p)
         self._draw_band(p)
+        if self.digitizer is not None:
+            self.digitizer.paint(p)
         p.end()
+
+    def _draw_locate(self, p: QPainter) -> None:
+        """地名定位标记：橙色圆环 + 白心 + 名称牌（画在帧缓存之上）。"""
+        loc = self._locate
+        if not loc:
+            return
+        fx = self.lonlat_to_screen(loc["lng"], loc["lat"])
+        sx, sy = float(fx.x()), float(fx.y())
+        if not (math.isfinite(sx) and math.isfinite(sy)):
+            return
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        # 外圈光晕：让标记在密集要素上也看得见
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(217, 119, 87, 52)))
+        p.drawEllipse(QPointF(sx, sy), 14.0, 14.0)
+        p.setBrush(QBrush(QColor("#ffffff")))
+        pen = QPen(QColor("#c96442"))
+        pen.setWidthF(2.0)
+        p.setPen(pen)
+        p.drawEllipse(QPointF(sx, sy), 7.5, 7.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor("#c96442")))
+        p.drawEllipse(QPointF(sx, sy), 2.6, 2.6)
+        text = str(loc.get("label") or "")
+        if text:
+            p.setFont(QFont("Microsoft YaHei UI", 9))
+            fm = p.fontMetrics()
+            tw = float(fm.horizontalAdvance(text)) + 16.0
+            th = float(fm.height()) + 6.0
+            bx = sx + 15.0
+            if bx + tw > self.width() - 6:
+                bx = max(6.0, sx - 15.0 - tw)
+            by = sy - th / 2.0
+            by = min(max(by, 4.0), self.height() - th - 4.0)
+            box = QRectF(bx, by, tw, th)
+            p.setPen(QPen(QColor("#e0dccd")))
+            p.setBrush(QBrush(QColor(255, 255, 255, 243)))
+            p.drawRoundedRect(box, 4.0, 4.0)
+            p.setPen(QColor("#1f1e1d"))
+            p.drawText(box, Qt.AlignCenter, text)
+        p.restore()
 
     def _draw_selection(self, p: QPainter) -> None:
         """选中的要素描朱红边 + 半透明填充（只画前 SEL_DRAW_LIMIT 个，剩下的画外框）。"""
@@ -3918,9 +4110,10 @@ class MapView(QWidget):
             p.setPen(pen)
             lat += step
 
-    def _view_world_rect(self) -> tuple[float, float, float, float]:
-        return ((0 - self.tx) / self.scale, (0 - self.ty) / self.scale,
-                (self.width() - self.tx) / self.scale, (self.height() - self.ty) / self.scale)
+    def _view_world_rect(self, padding: int = 0) -> tuple[float, float, float, float]:
+        return ((-padding - self.tx) / self.scale, (-padding - self.ty) / self.scale,
+                (self.width() + padding - self.tx) / self.scale,
+                (self.height() + padding - self.ty) / self.scale)
 
     # ------------------------------------------------------------- 要素标注
     def _layer_paint_style(self, lay) -> dict:
@@ -4049,7 +4242,6 @@ class MapView(QWidget):
                               or self._view_need(c) is None):
             return None          # 视口外/范围未知时不派发标注任务
         if self._label_table_ok(lay, field):
-            # 整层锚点表已就绪：每帧现筛，拖动时标注跟着地图走，不读盘也不排队。
             return self._derive_labels(lay, field, view)
         cache = self._labels.get(lay.id)
         if lay.id in self._label_tables:
@@ -4125,13 +4317,13 @@ class MapView(QWidget):
             return
         if (self._layer_paint_style(lay).get("label_field") or "") != field:
             return
+        self._label_overlay_revision += 1
         if kind == "table" and xy is not None:
             # 整层锚点表：之后所有视口都从它派生，不再触发磁盘读
             self._labels_anchors[lid] = {"field": field, "xy": xy,
                                          "texts": texts, "angles": angles,
                                          "rect": rect}
             self._labels.pop(lid, None)
-            self._derive_labels(lay, field, self._view_lonlat_rect())
             self.update()
             return
         if kind == "table":
@@ -4148,18 +4340,49 @@ class MapView(QWidget):
 
 
     def _paint_labels(self, p: QPainter) -> None:
-        """在帧缓存之上画要素标注（屏幕坐标，带简单避让 + 白色描边）。"""
+        """拖动时只平移已排好的标注；连续缩放时等手势停下再按新比例排版。"""
         if self._frame is None or not self._vec_layers:
             return
-        view = self._view_lonlat_rect()
-        for lay in self._layers_render_order():
-            if not self.visible.get(lay.id, True):
-                continue
-            st = self._layer_paint_style(lay)
-            cache = self._ensure_labels(lay, st, view)
-            if not cache:
-                continue
-            self._draw_label_set(p, cache, st)
+        viewport = self._viewport()
+        dpr = self._device_pixel_ratio()
+        scene = tuple((lay.id, self._label_sig(lay), style_signature(getattr(lay, "style", None)))
+                      for lay in self._vec_layers if self.visible.get(lay.id, True))
+        if self._drag_from is not None or self._label_nav_timer.isActive():
+            if self._label_overlay is not None and self._label_overlay_key is not None:
+                old_view, old_dpr, old_scene, *_ = self._label_overlay_key
+                if (old_scene == scene and old_dpr == dpr
+                        and old_view[0] == viewport[0]):
+                    p.drawPixmap(QPointF(self.tx - old_view[1], self.ty - old_view[2]),
+                                 self._label_overlay)
+            return
+
+        key = (viewport, dpr, scene, self._label_overlay_revision, self._vec_busy)
+        if key != self._label_overlay_key:
+            self._label_overlay_key = key
+            self._label_overlay = None
+            view = self._view_lonlat_rect()
+            items = []
+            for lay in self._layers_render_order():
+                if not self.visible.get(lay.id, True):
+                    continue
+                style = self._layer_paint_style(lay)
+                cache = self._ensure_labels(lay, style, view)
+                if cache and cache.get("texts"):
+                    items.append((cache, style))
+            if items:
+                overlay = QPixmap(max(1, round(self.width() * dpr)),
+                                  max(1, round(self.height() * dpr)))
+                overlay.setDevicePixelRatio(dpr)
+                overlay.fill(Qt.transparent)
+                painter = QPainter(overlay)
+                try:
+                    for cache, style in items:
+                        self._draw_label_set(painter, cache, style)
+                finally:
+                    painter.end()
+                self._label_overlay = overlay
+        if self._label_overlay is not None:
+            p.drawPixmap(0, 0, self._label_overlay)
 
     def _draw_label_set(self, p: QPainter, cache: dict, st: dict) -> None:
         xy = cache.get("xy")

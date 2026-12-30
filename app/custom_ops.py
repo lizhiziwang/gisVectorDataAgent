@@ -36,16 +36,22 @@ _CUSTOM_NAMES: set[str] = set()
 # 生成代码里允许出现的名字（其余一律拒绝）
 _ALLOWED_BUILTINS = (
     "abs", "all", "any", "bool", "dict", "divmod", "enumerate", "filter", "float",
-    "format", "frozenset", "int", "isinstance", "iter", "len", "list", "map", "max",
+    "format", "frozenset", "getattr", "hasattr", "int", "isinstance", "iter", "len", "list",
+    "map", "max",
     "min", "next", "pow", "range", "reversed", "round", "set", "slice", "sorted",
     "str", "sum", "tuple", "zip", "print", "True", "False", "None",
+    # 生成代码用 try/except 很常见；异常类必须注入，否则会得到
+    # “name 'Exception' is not defined” 这种莫名其妙的运行期错误。
+    "Exception", "BaseException", "ValueError", "TypeError", "KeyError",
+    "AttributeError", "IndexError", "ZeroDivisionError", "RuntimeError",
+    "NotImplementedError", "StopIteration",
 )
 _BANNED_NODES = (ast.Import, ast.ImportFrom, ast.While, ast.ClassDef,
                  ast.AsyncFunctionDef, ast.AsyncFor, ast.AsyncWith, ast.Global,
                  ast.Nonlocal)
 _BANNED_NAMES = {"open", "exec", "eval", "compile", "__import__", "input", "breakpoint",
                  "exit", "quit", "globals", "locals", "vars", "dir", "help", "type",
-                 "getattr", "setattr", "delattr", "memoryview", "super", "object"}
+                 "setattr", "delattr", "memoryview", "super", "object"}
 # 只靠“禁 import/open”不够：pd.read_pickle 这类模块方法本身就能执行代码/读写文件
 _BANNED_ATTRS = {
     "read_pickle", "read_csv", "read_table", "read_json", "read_parquet", "read_feather",
@@ -93,12 +99,52 @@ def check_code(code: str) -> None:
                 raise OperatorError(f"不允许使用 `{node.id}`。")
 
 
+def _safe_hasattr(obj, name) -> bool:
+    """只允许检查普通的公开属性，避免用 hasattr 绕过 __ 属性限制。"""
+    if not isinstance(name, str) or name.startswith("_") or name in _BANNED_ATTRS:
+        return False
+    return hasattr(obj, name)
+
+
+def _safe_getattr(obj, name, *default):
+    """受限 getattr：只读公开属性；不允许借它绕过 __ / 危险方法限制。"""
+    if not isinstance(name, str) or name.startswith("_") or name in _BANNED_ATTRS:
+        if default:
+            return default[0]
+        raise AttributeError(f"不允许访问属性 {name!r}")
+    try:
+        return getattr(obj, name)
+    except AttributeError:
+        if default:
+            return default[0]
+        raise
+
+
+_REAL_IMPORT = builtins.__import__
+_IMPORT_ROOTS = {"numpy", "pandas", "geopandas", "shapely", "pyproj"}
+
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    """只允许 numpy/pandas/geopandas/shapely/pyproj 的内部延迟导入。
+
+    生成代码本身禁止写 import；但 ndarray.any() 这类库内部实现会查
+    ``__import__``，沙箱的 __builtins__ 里没有就会冒出 KeyError('__import__')。
+    """
+    root = str(name or "").split(".")[0]
+    if root not in _IMPORT_ROOTS:
+        raise ImportError(f"沙箱不允许导入 {name!r}")
+    return _REAL_IMPORT(name, globals, locals, fromlist, level)
+
+
 def _safe_env() -> dict:
     """执行环境：只给四件套 + 两个坐标辅助 + 白名单内建函数。"""
     env = {name: getattr(builtins, name) for name in _ALLOWED_BUILTINS
            if hasattr(builtins, name)}
     env.update({"__builtins__": env, "pd": pd, "np": np,
                 "gpd": gpd, "shapely": shapely})
+    env["hasattr"] = _safe_hasattr
+    env["getattr"] = _safe_getattr
+    env["__import__"] = _safe_import
     env["metric"] = _metric
     env["to_wgs"] = _to_wgs
     return env
@@ -152,7 +198,19 @@ def run_op(spec: dict, gdf, args: dict):
         raise OperatorError("算子必须返回 (GeoDataFrame 或 None, 说明文字)。")
     if out is not None:
         if not isinstance(out, gpd.GeoDataFrame):
-            raise OperatorError("算子返回的第一个值不是 GeoDataFrame。")
+            # 常见生成错误：`res = res[cols]` 把几何列裁掉，返回了普通
+            # DataFrame。只要行数对得上，就用输入 gdf 的几何补回来，
+            # 不让用户看到“返回值不是 GeoDataFrame”这种实现细节。
+            if isinstance(out, pd.DataFrame) and len(out) == len(gdf):
+                geom_name = gdf.geometry.name
+                if geom_name in out.columns:
+                    out = gpd.GeoDataFrame(out, geometry=geom_name, crs=gdf.crs)
+                else:
+                    out = gpd.GeoDataFrame(out, geometry=gdf.geometry.values,
+                                           crs=gdf.crs)
+                msg = str(msg or "") + "（已自动补回被裁掉的几何列）"
+            else:
+                raise OperatorError("算子返回的第一个值不是 GeoDataFrame。")
         if out.geometry.name not in out.columns:
             raise OperatorError("返回的 GeoDataFrame 里没有几何列。")
         if len(out) == 0:
@@ -205,6 +263,20 @@ def load_all() -> list[dict]:
         except Exception:
             continue
     return out
+
+
+def get_spec(name: str) -> dict | None:
+    """按算子名读取已落盘的自定义算子；不存在/坏文件返回 None。"""
+    n = _safe_name(name)
+    f = OPS_DIR / f"{n}.json"
+    if not f.exists():
+        return None
+    try:
+        spec = json.loads(f.read_text(encoding="utf-8"))
+        check_code(spec.get("code") or "")
+        return spec
+    except Exception:
+        return None
 
 
 def install(spec: dict) -> dict:

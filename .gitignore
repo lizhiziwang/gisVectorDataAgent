@@ -20,6 +20,9 @@ Thumbs.db
 *.tmp
 *.bak
 ~$*
+.piptmp/
+pipwork/
+tmp/
 
 # ---- 文档配图 / 本地调试产物（docs/*.md 仍然入库）----
 docs/perf/
@@ -28,3 +31,10 @@ tools/_probe_*.py
 tools/probe_*.py
 tools/_tmp_*
 samples/raster/
+
+# ---- 本地工具（终端里的独立 bash 等） ----
+.tools/
+
+# ---- 打包 / 构建产物 ----
+build/
+dist/

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -256,6 +258,72 @@ def shp_field_names(cols: list[str]) -> list[str]:
     return out
 
 
+def gdb_layer_names_for(names, limit: int = 60) -> list[str]:
+    """给一个 .gdb 里的多个图层起名字：去重、截断、去掉非法字符。
+
+    FileGDB 的图层名上限比 Shapefile 宽松（60 个字符），但 ArcGIS 对
+    `:` `\\` `*` `?` 这些字符不客气，顺手换成下划线；重名加 _2 后缀。
+    """
+    used: set[str] = set()
+    out: list[str] = []
+    for raw in names:
+        s = "".join(ch if (ch.isalnum() or ch in "._-（）()、 ") else "_"
+                    for ch in str(raw or "")).strip(" ._") or "layer"
+        s = s[:limit]
+        base, k = s, 2
+        while s.lower() in used:
+            tail = f"_{k}"
+            s = base[:limit - len(tail)] + tail
+            k += 1
+        used.add(s.lower())
+        out.append(s)
+    return out
+
+
+def export_layers_gdb(items, dest: Path, crs=None) -> Path:
+    """把多个图层写进同一个 Esri FileGDB（`.gdb` 文件夹数据库），返回路径。
+
+    `items` 是 [(GeoDataFrame, 图层名), ...]。GDB 是"一个数据集装多个图层",
+    正好对上「两个图层导出一份 gdb」这种需求 —— 以前没有这个出口，
+    Agent 只能自己拼检查/修复/筛选步骤去够，结果刷出一屏中间图层。
+
+    · 统一坐标系：不给 `crs` 就用第一个图层的；其余图层跟着转，免得
+      一个 gdb 里混着几套坐标，ArcGIS 打开时报警；
+    · 依赖 pyogrio 的 OpenFileGDB 写驱动（GDAL ≥ 3.6 才有写能力）。
+    """
+    import pyogrio
+
+    items = [(g, str(n)) for g, n in items if g is not None]
+    if not items:
+        raise ValueError("没有可导出的图层。")
+    dest = Path(dest)
+    if dest.suffix.lower() != ".gdb":
+        dest = dest.with_name(dest.name + ".gdb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        # GDB 是文件夹：同名就整体换掉，不然旧图层会留在里面
+        if dest.is_dir():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
+
+    names = gdb_layer_names_for([n for _, n in items])
+    base_crs = crs or next((g.crs for g, _ in items if g.crs is not None), None)
+    for (gdf, _), layer_name in zip(items, names):
+        g = gdf
+        if base_crs is not None:
+            if g.crs is None:
+                g = g.set_crs(base_crs, allow_override=True)
+            elif g.crs != base_crs:
+                g = g.to_crs(base_crs)
+        with warnings.catch_warnings():
+            # Integer64 → Float64 之类的提示对用户没意义，写盘成功更重要
+            warnings.simplefilter("ignore")
+            pyogrio.write_dataframe(g, dest, layer=layer_name,
+                                    driver="OpenFileGDB")
+    return dest
+
+
 def export_layer(gdf: gpd.GeoDataFrame, name: str, fmt: str, dest: Path) -> Path:
     """把图层写成文件，返回实际文件路径（fmt: geojson/gpkg/shp/csv）。"""
     fmt = fmt.lower()
@@ -267,6 +335,9 @@ def export_layer(gdf: gpd.GeoDataFrame, name: str, fmt: str, dest: Path) -> Path
         payload = json_safe(json.loads(g.to_json(drop_id=True)))
         dest.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), "utf-8")
         return dest
+
+    if fmt in ("gdb", "filegdb", "openfilegdb"):
+        return export_layers_gdb([(gdf, name)], dest)
 
     if fmt == "gpkg":
         gdf.to_file(dest, driver="GPKG", layer=safe[:60])

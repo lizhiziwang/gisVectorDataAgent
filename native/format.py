@@ -9,7 +9,9 @@ LABELS = {
     "to": "目标坐标系", "expression": "表达式", "predicate": "空间关系",
     "total": "合计", "area_m2": "总面积", "length_m": "总长度", "meta": "概况",
 }
-HIDDEN = {"features_in", "features_out", "table", "meta", "unit", "total"}
+HIDDEN = {"features_in", "features_out", "table", "meta", "unit", "total",
+          # 导出 GDB：路径/层数已经在 message 里说人话，别在摘要行里重复一遍
+          "path", "count", "layers"}
 
 
 def fmt_num(v) -> str:

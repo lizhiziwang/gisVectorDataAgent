@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QLinearGradient,
                            QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
@@ -173,7 +173,14 @@ def _sub(text: str) -> QLabel:
 
 
 class LayerStyleDialog(QDialog):
-    """改一个图层的渲染样式。`style()` 返回可直接写回图层的字典。"""
+    """改一个图层的渲染样式。`style()` 返回可直接写回图层的字典。
+
+    `changed` 在任何控件改动后发出（拖动滑块、挑颜色、换标注字段…），
+    MainWindow 拿它做「地图实时预览」，不用等点保存 —— 弹窗里的小预览
+    和大地图同时跟着变，才不会出现「设置里不透明、地图上还透明」的错觉。
+    """
+
+    changed = Signal()
 
     def __init__(self, layer, parent=None):
         super().__init__(parent)
@@ -494,3 +501,5 @@ class LayerStyleDialog(QDialog):
             self.preview.set_sample(self.style(), self._kind, "", raster=True)
         else:
             self.preview.set_sample(self.style(), self._kind, self.sample_text())
+        # 通知外面（MainWindow）把同一份样式画到地图上
+        self.changed.emit()

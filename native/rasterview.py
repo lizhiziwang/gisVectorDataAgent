@@ -66,7 +66,7 @@ TILE_MARGIN = 2
 #: 视口最多切多少块；超过就走整窗兜底，避免一次请求把缓存打爆
 MAX_TILES_PER_FRAME = 320
 #: 缓存预算：按 QImage 实际字节数控制，默认 128 MB
-TILE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+TILE_CACHE_MAX_BYTES = 24 * 1024 * 1024
 TILE_CACHE_MAX_ITEMS = 512
 
 
@@ -183,7 +183,7 @@ SOURCE_BLOCK = 256
 SOURCE_BLOCK_MARGIN = 1
 #: 单帧最多从源块拼多少块；超过就退回 read_window 的整窗/目标块路径。
 MAX_SOURCE_BLOCKS_PER_FRAME = 640
-SOURCE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+SOURCE_CACHE_MAX_BYTES = 24 * 1024 * 1024
 SOURCE_CACHE_MAX_ITEMS = 512
 
 
@@ -256,9 +256,9 @@ SOURCE_CACHE = RasterSourceCache()
 #
 # 这里缓存的是解码后的 QImage，不是原始字节：平移回来时直接画，不再解码。
 # 键是最终请求 URL；同一 URL 的瓦片在缩放/平移时天然复用。上限按像素算，
-# 256 张 256² RGBA 约 64 MB，和本地栅格的两层缓存保持同一量级。
+# 在线瓦片和本地栅格的缓存分别计费。
 # ---------------------------------------------------------------------------
-ONLINE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+ONLINE_CACHE_MAX_BYTES = 24 * 1024 * 1024
 ONLINE_CACHE_MAX_ITEMS = 256
 #: 单帧最多请求多少张在线瓦片；异常视口（比如整世界误算到 z15）直接放弃，
 #: 避免一个图层把渲染线程拖进几十分钟的下载循环。
@@ -1515,7 +1515,7 @@ class RasterPipeline:
             self._partial_views.pop(lid, None)
             TILE_CACHE.clear_layer(lid)
             SOURCE_CACHE.clear_layer(lid)
-        # 没有在线图层了就把网瓦片缓存一起释放，别让 64 MB 跟着会话空转。
+        # 没有在线图层了就释放瓦片缓存。
         if not any(getattr(l, "online", None) for l in self.layers):
             ONLINE_CACHE.clear()
 

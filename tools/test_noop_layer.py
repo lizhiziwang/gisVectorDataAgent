@@ -21,13 +21,16 @@ r2 = _dedupe(store, lay.id)
 print("去重(零重复): ok=", r2.ok, "layer=", r2.layer, "|", r2.message)
 assert r2.layer is None and len(store.layers) == n0
 
-# 有变化的修复仍然建层
+# 有变化的修复：就地修好原图层，不新建副本
 bad = Polygon([(0,0),(2,2),(2,0),(0,2)])   # 自相交
 store.add(gpd.GeoDataFrame({"a":[1]}, geometry=[bad], crs=4326), "坏面")
 badlay = [l for l in store.layers.values() if l.name == "坏面"][0]
+n_before = len(store.layers)
 r3 = _fix(store, badlay.id)
 print("修复(有变化): ok=", r3.ok, "layer=", r3.layer.name if r3.layer else None, "|", r3.message)
-assert r3.layer is not None
+assert r3.layer is not None and r3.layer.id == badlay.id
+assert len(store.layers) == n_before, "就地修改不该多出图层"
+assert bool(store.get(badlay.id).gdf.geometry.is_valid.iloc[0])
 
 # $prev 兜底：修复零变化之后，下一步还能用 $prev
 steps, lines, new = run_plan(store, [

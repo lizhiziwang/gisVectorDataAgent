@@ -28,7 +28,7 @@ GUI_TESTS = {
     "test_task_center.py", "test_clarify_flow.py", "test_settings_dialog.py",
     "test_mentions_desktop.py", "test_highlight_desktop.py",
     "test_highlight_agent.py", "test_tool_groups.py", "test_tool_manage.py",
-    "test_flow.py",
+    "test_flow.py", "test_platform.py",
 }
 
 #: 需要外部服务（真实 LLM 接口）的测试，跳过。
@@ -61,6 +61,16 @@ ORDER = [
     "test_clarify_flow.py",
     "test_settings_dialog.py",
     "test_flow.py",
+    "test_empty_layer.py",
+    "test_draw_square.py",
+    "test_draw_shape.py",
+    "test_nl_routing.py",
+    "test_rename_layer.py",
+    "test_auto_toolgen.py",
+    "test_tool_repair.py",
+    "test_mode_router.py",
+    "test_knowledge_vector.py",
+    "test_platform.py",
 ]
 
 

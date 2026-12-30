@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
 os.environ["GIS_AGENT_PERSIST"] = "0"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import QBuffer, QByteArray, QEventLoop, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QEventLoop, QTimer, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton
 
@@ -367,18 +367,14 @@ finally:
 # ---------------------------------------------------------------- 弹窗 / 工具入口
 print("[3] 工具库入口与弹窗")
 from native.app import MainWindow
-from native.dialogs import OnlineMapDialog
+from native.dialogs import ImportDataDialog, OnlineMapDialog
 
 win = MainWindow()
 win._refresh_tools()
-sections = []
-for i in range(win.tool_box.count()):
-    w = win.tool_box.itemAt(i).widget()
-    if w is not None and hasattr(w, "_title"):
-        labels = [b.text() for b in w.findChildren(QPushButton)]
-        sections.append((w._title, labels))
-check("工具库有底图入口", any(t == "底图" and any("在线地图" in s for s in labels)
-                         for t, labels in sections))
+check("工具库已移除在线地图", not win.tool_tree.findItems(
+    "在线地图", Qt.MatchExactly | Qt.MatchRecursive))
+picker = ImportDataDialog(win)
+check("导入弹窗有在线地图入口", any(b.text() == "在线地图…" for b in picker.findChildren(QPushButton)))
 
 dlg = OnlineMapDialog(win)
 labels = [x.text() for x in dlg.findChildren(QLabel)]
