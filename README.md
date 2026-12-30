@@ -958,12 +958,13 @@ QPainter 在 GL 上要把路径三角化（stencil-and-cover），而 CPU 光栅
 图层同步。测试：`tools/test_terrain3d.py`（数据）、`tools/test_terrain3d_gl.py`（真 GL，
 无桌面会话时自动跳过）、`tools/test_map3d_ui.py`（按钮/回退）。
 
-性能口径（本机实测，2026-12）：示例 DEM+影像+道路，`build_scene` 113 ms，256 网格
-26 ms，网格+法线 8 ms；1200×800 抓帧 3.7 ms（含一次回读，日常旋转不读回）。
-2 万个小面图层一次贴图构建约 1.05 s，之后旋转/缩放仍走 GPU；矢量构建有 2 s 上限。
-所以当前规模下渲染性能不需要 C++ 后备——热点已经是「把矢量画进 1024 贴图」这一段
-CPU/QPainter 构建，真要再放大，优先做后台构建、贴图合批或降低贴图分辨率，而不是重写
-一个 C++ 渲染器。若后续要支持百万级矢量同时进三维，再考虑把这段构建下沉到 C++/pyc。
+性能口径（本机实测，2026-12，`tools/bench_scene3d.py`）：示例 DEM+影像+道路，
+`build_scene` 约 120 ms，256 网格 24 ms，网格+法线 7 ms；1200×800 抓帧约 3.4 ms
+（含一次回读，日常旋转不读回）。2 万个小面图层一次贴图构建约 1.03 s，之后旋转/缩放
+仍走 GPU；矢量构建有 2 s 上限。所以当前规模下渲染性能不需要 C++ 后备——热点已经是
+「把矢量画进 1024 贴图」这一段 CPU/QPainter 构建，真要再放大，优先做后台构建、
+贴图合批或降低贴图分辨率，而不是重写一个 C++ 渲染器。若后续要支持百万级矢量同时进
+三维，再考虑把这段构建下沉到 C++/pyc。
 
 已知边界：目前点符号是先画进贴图的「贴地圆点」，不是独立 billboard；面还没有按字段
 拉伸成建筑体；二维的要素标注没有贴进三维；贴图是投影烘焙的，贴近看会按贴图分辨率变糊；
@@ -1154,7 +1155,8 @@ gis-agent/
 │               @ 图层提及解析（mentions.py）、配置读写（config.py）、
 │               流程 DAG 与执行 / Agent 搭图（flow.py）
 ├─ tools/       验证与性能工具：verify_render（完备性 + 像素比对）、perf_*（耗时分解）、
-│               test_*（回归）、run_regression.py（跑全部回归）、smoke_app（整机冒烟）
+│               bench_scene3d（三维构建/出图基准）、test_*（回归）、run_regression.py
+│               （跑全部回归）、smoke_app（整机冒烟）
 ├─ samples/     内置示例 GeoJSON
 ├─ docs/        验证截图（perf/）、QGIS 对照头文件、架构文档（ARCHITECTURE.md）、
 │               运行时设计（AGENT-RUNTIME-DESIGN.md）
