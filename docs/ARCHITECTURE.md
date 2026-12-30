@@ -52,7 +52,7 @@ gis-agent/
 │   ├── agent_settings.py    Agent 设置窗口（模型 / 记忆 / 技能 / 工具库 / 逐步确认 / 平台六个页签）
 │   ├── platform_page.py     平台管理页：概览 / 智能体 / 模型 / 知识库 / 工具与 MCP / 技能 / 远控 / 监控 / 安全
 │   ├── rasterview.py        独立栅格渲染管线（RasterViewPort / 线程 / 缓存 / 拉伸）
-│   ├── terrain3d.py         三维数据层：DEM 挑选、地形网格、正射贴图（不依赖 GL，可无头测试）
+│   ├── terrain3d.py         三维数据层：DEM 挑选、地形网格、正射贴图（在线底图重投影，不依赖 GL，可无头测试）
 │   ├── mapview3d.py         三维场景：QOpenGLWidget + GL 3.3 Core，地形网格 / 贴图 / 光照 / 轨道相机
 │   ├── proj.py              两条管线共用的 Web Mercator 投影函数
 │   ├── chat.py              对话面板：对话/轨迹、任务胶囊、工具状态、模型选择器、统计、计划卡、步骤卡片
@@ -583,6 +583,10 @@ GPKG / FileGDB / FlatGeobuf / 有 `.qix` 的 Shapefile 按视口读本来就是�
   仍等整图返回。
 - **WMS**：`build_wms_url()` 保留用户地址里的 `LAYERS/STYLES/VERSION`，按当前视口
   补 `BBOX/WIDTH/HEIGHT/SRS`（1.3.0 用 `CRS`），请求一张图后铺满视口。
+- **三维**：`terrain3d` 复用同一套 `_render_online_layer()`，构造一个按 Web Mercator
+  算好的合成视口，先得到整幅在线图，再在 `_mercator_to_plate()` 里逐行重投影到三维
+  网格的线性经纬度 y 轴。默认底图「天地图地形」由 `MainWindow._ensure_3d_terrain_base()`
+  在进入三维时自动加到图层栈最底层，并跳过 `MapView.fit_all()` 的范围计算。
 - **缓存**：`ONLINE_CACHE` 是解码后 `QImage` 的 LRU（默认 64 MB / 256 张），
   键是最终请求 URL + 自定义请求头；缩放/平移回来直接复用，不重复下载、不重复解码。
   网络请求在 `_TileFetcher` 的下载线程里同步做（不在主线程，也不在渲染线程），
@@ -708,8 +712,16 @@ shapely.from_wkb → pyproj 转 WGS84 → vectorstream.paint_stream_layer 边拉
   再用 `Terrain.skirt_mesh()` 生成落到地面的垂直裙边，高差处也不会像一块悬空的布。
 - 相机是轨道式：`target / yaw / pitch / distance`，透视矩阵在 `paintGL` 里算。左键平移、
   右键旋转、滚轮缩放、双击复位，向上对齐 ArcGIS Pro 的 Scene 操作习惯。
+- 默认底图：进入三维时 `MainWindow._ensure_3d_terrain_base()` 检查并补充一层
+  「天地图地形」(`ter_w` 全球地形晕渲 WMTS)，压在最底层；已有同源层就不重复加。它和
+  其他在线图层一样走 `app.online_map` 的配置/Token/URL 逻辑，`RasterLayer.online` 非空。
+  在线图层在 `terrain3d.render_online_drape()` 里用与二维相同的合成器画一张 Web Mercator
+  图（XYZ/WMTS 瓦片或 WMS 单图），再由 `_mercator_to_plate()` 逐行重采样到地形网格的线性
+  经纬度 y 轴；默认底图不占矢量贴图的 2 s 预算。没有 DEM 时它只是贴图，不提供高程。
+  `MapView.fit_all()` 会跳过在线图层，避免「全图」被全球底图拉到世界范围；`Store.add()`
+  新建背景类算子时会把它插在底部在线底图之上，避免结果层被底图盖住。
 - 贴图只覆盖 DEM 范围；DEM 自己不作为贴图源重复叠一遍。当前没有做异步构建、阴影贴图、
-  点 billboard、按字段拉伸、三维标注和在线底图烘焙；这些都在 README 的已知边界里写明。
+  点 billboard、按字段拉伸和三维标注；这些都在 README 的已知边界里写明。
 
 ---
 

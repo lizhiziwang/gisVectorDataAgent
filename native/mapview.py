@@ -1844,6 +1844,10 @@ class MapView(QWidget):
         for lay in self.layers:
             if not self.visible.get(lay.id, True):
                 continue
+            # 在线底图（尤其全球瓦片）覆盖全世界，不能参与「缩放至全部图层」，
+            # 否则一旦加载底图，全图就永远跳到全球范围。
+            if getattr(lay, "online", None):
+                continue
             c = self._cache.get(lay.id)
             if c is not None and c.provider is not None and c.extent is None:
                 if not c.bounds_failed:

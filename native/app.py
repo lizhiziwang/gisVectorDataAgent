@@ -1917,6 +1917,33 @@ class MainWindow(QMainWindow):
         self.task_notice.raise_()
         return True
 
+    def _ensure_3d_terrain_base(self) -> None:
+        """三维默认底图：天地图全球地形。已有同源地形层就不再添加。"""
+        if str(os.environ.get("GIS_AGENT_3D_TIANDITU", "1")).strip().lower() in (
+                "0", "false", "no", "off"):
+            return
+        for lay in self.store.layers.values():
+            cfg = getattr(lay, "online", None) or {}
+            url = str(cfg.get("url", "") or "").lower()
+            if "tianditu.gov.cn" in url and "/ter_w/" in url:
+                return
+        try:
+            from app.online_map import online_raster_info, tianditu_terrain_config
+            cfg = tianditu_terrain_config()
+            info = online_raster_info(cfg)
+            lay = self.store.add_raster(
+                info, str(cfg.get("name") or "天地图地形"),
+                source=str(cfg.get("url") or ""), op="online", online=cfg)
+        except Exception as e:  # noqa: BLE001
+            self.set_status(f"天地图地形加载失败：{e}")
+            return
+        # 压在最底层，作为地形/矢量/影像下方的默认底图。
+        self.store.reorder([lay.id])
+        self.visible[lay.id] = True
+        if not self.current_layer:
+            self.current_layer = lay.id
+        self.refresh_layers(fit=False)
+
     def _on_3d_failed(self, why: str) -> None:
         self.set_status(f"三维渲染不可用：{why}")
         if self.map3d_active:
@@ -1941,6 +1968,8 @@ class MainWindow(QMainWindow):
             self.btn3d.setChecked(False)
             return
         view = self.map3d
+        # 三维场景默认带一张全球地形底图；没有本地 DEM 时先保证脚下有地形晕渲。
+        self._ensure_3d_terrain_base()
         # 把当前二维视野作为没有 DEM 时的参照范围，切到三维不会看到一块空天
         try:
             fallback = self.map._view_lonlat_rect()

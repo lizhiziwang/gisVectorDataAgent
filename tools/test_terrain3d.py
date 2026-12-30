@@ -14,10 +14,13 @@ import numpy as np
 import geopandas as gpd
 from shapely.geometry import Point
 
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
-from app.engine import Layer
+from app.engine import Layer, Store
+from app.online_map import online_raster_info, tianditu_terrain_config
 from app.raster import RasterLayer, read_info
+import native.terrain3d as terrain3d_module
 from native.terrain3d import build_scene, build_terrain, pick_dem_layer
 
 FAILS = []
@@ -110,6 +113,44 @@ def main() -> int:
     empty = build_scene([], {}, fallback_extent=(104.0, 30.5, 104.1, 30.6),
                         terrain_grid=32)
     check("空图层也能建平地", bool(empty and not empty.terrain.has_dem), True)
+
+    print("[7] 在线底图贴进三维")
+    cfg = tianditu_terrain_config()
+    check("天地图地形配置", (cfg["method"], cfg["name"]), ("wmts", "天地图地形"))
+    check("天地图地形是 _w 且带 tk 占位",
+          "/ter_w/" in cfg["url"] and "tk={token}" in cfg["url"], True)
+    base = RasterLayer("base", "天地图地形", online_raster_info(cfg),
+                       source=cfg["url"], op="online", online=cfg)
+    orig_online = terrain3d_module._render_online_layer
+
+    def fake_online(layer, vp, *args, **kwargs):
+        img = QImage(int(vp.width), int(vp.height),
+                     QImage.Format_ARGB32_Premultiplied)
+        img.fill(QColor(12, 120, 222, 255))
+        return img
+
+    terrain3d_module._render_online_layer = fake_online
+    try:
+        scene_online = build_scene([dem, base], {"dem": True, "base": True},
+                                   terrain_grid=32, drape_long_side=128,
+                                   vector_budget=0.1)
+        check("在线底图进入贴图", bool(scene_online and scene_online.drape), True)
+        c = scene_online.drape.pixelColor(scene_online.drape.width() // 2,
+                                          scene_online.drape.height() // 2)
+        check("在线底图重投影后颜色不变", (c.red(), c.green(), c.blue()),
+              (12, 120, 222))
+    finally:
+        terrain3d_module._render_online_layer = orig_online
+
+    print("[8] 默认底图不挡后续背景算子")
+    store = Store()
+    store.add(road, "道路")
+    b = store.add_raster(online_raster_info(cfg), "天地图地形",
+                         op="online", online=cfg)
+    store.reorder([b.id])
+    bg = store.add(road, "道路缓冲区", op="buffer")
+    check("默认底图仍是最底层", list(store.layers)[0], b.id)
+    check("新背景算子压在底图上面", list(store.layers)[1], bg.id)
 
     app.quit()
     print()

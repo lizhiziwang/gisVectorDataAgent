@@ -315,8 +315,15 @@ class Store:
         self.layers[lid] = lay
         if lay.op in BACK_OPS:
             # 背景类算子垫底：字典顺序 = 渲染顺序（第一个最先画、压在最下面）。
-            # 之后用户在图层面板里拖到哪一层就以哪一层为准。
-            self.reorder([lid] + [k for k in self.layers if k != lid])
+            # 但在线底图要一直垫在背景算子下面；否则新算子会跑到全球底图
+            # 底下，整层被底图盖住。
+            order = [k for k in self.layers if k != lid]
+            at = 0
+            while at < len(order) and getattr(self.layers[order[at]],
+                                                "online", None):
+                at += 1
+            order.insert(at, lid)
+            self.reorder(order)
         # 先把 meta 算好：换出后 UI 仍然只读缓存，不会重新读盘
         try:
             lay.meta()

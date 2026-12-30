@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -32,6 +33,15 @@ FETCH_TIMEOUT = 6.0
 
 #: 墨卡托半周长（EPSG:3857，米）
 MERCATOR_R = 20037508.342789244
+
+#: 三维场景默认底图：天地图「全球地形晕渲」WMTS。
+#: 地址用 {s}/{z}/{x}/{y}/{token} 占位，Key 可用 GIS_AGENT_TIANDITU_KEY 覆盖。
+TIANDITU_TERRAIN_URL = (
+    "https://t{s}.tianditu.gov.cn/ter_w/wmts?SERVICE=WMTS&REQUEST=GetTile"
+    "&VERSION=1.0.0&LAYER=ter&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles"
+    "&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={token}"
+)
+TIANDITU_TERRAIN_KEY = "e45274b0235bb913eceb393aabbf9c9c"
 
 
 class OnlineMapError(ValueError):
@@ -348,6 +358,23 @@ def validate_config(method: str, url: str, name: str, token: str = "",
     if subdomains:
         out["subdomains"] = subdomains
     return out
+
+
+def tianditu_terrain_config(token: str | None = None) -> dict:
+    """三维默认底图配置：天地图全球地形晕渲（WMTS，Web Mercator）。
+
+    Key 优先用参数，其次环境变量 GIS_AGENT_TIANDITU_KEY，最后用内置 Key。
+    注意这是「地形晕渲」底图，不是 DEM 高程瓦片；没有本地 DEM 时三维地形
+    本身仍是平的，只把全球地形底图贴上去。
+    """
+    key = str(token if token is not None
+              else os.environ.get("GIS_AGENT_TIANDITU_KEY", "")).strip()
+    if not key:
+        key = TIANDITU_TERRAIN_KEY
+    cfg = validate_config("wmts", TIANDITU_TERRAIN_URL, "天地图地形",
+                          token=key, token_key="tk")
+    cfg["subdomains"] = "01234567"
+    return cfg
 
 
 def method_label(method: str) -> str:

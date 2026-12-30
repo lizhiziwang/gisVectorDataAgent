@@ -1,4 +1,4 @@
-"""2D/3D 切换的界面回归：按钮、栈页、失败回退。
+"""2D/3D 切换的界面回归：按钮、栈页、失败回退和默认天地图地形底图。
 
 用法：.venv/Scripts/python.exe tools/test_map3d_ui.py
 默认（offscreen）验证「没有 OpenGL 上下文时退回二维」；桌面会话下验证真正进入三维。
@@ -11,13 +11,24 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("GIS_AGENT_PERSIST", "0")
 
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app.raster import read_info
 from native.app import MainWindow
+import native.rasterview as rasterview
+import native.terrain3d as terrain3d
 
 FAILS = []
+
+
+def _fake_online(layer, vp, *args, **kwargs):
+    """测试里不联网：任何在线图层都返回一张纯色图。"""
+    img = QImage(int(vp.width), int(vp.height),
+                 QImage.Format_ARGB32_Premultiplied)
+    img.fill(QColor(40, 120, 80, 255))
+    return img
 
 
 def check(name, got, want=True):
@@ -29,6 +40,10 @@ def check(name, got, want=True):
 
 def main() -> int:
     app = QApplication.instance() or QApplication([])
+    orig_rv = rasterview._render_online_layer
+    orig_t3 = terrain3d._render_online_layer
+    rasterview._render_online_layer = _fake_online
+    terrain3d._render_online_layer = _fake_online
     win = MainWindow()
     win.resize(1100, 760)
     win.show()
@@ -42,6 +57,23 @@ def main() -> int:
     win.btn3d.click()
     QTest.qWait(700)
 
+    base = next((l for l in win.store.layers.values()
+                 if l.name == "天地图地形"), None)
+    check("进入三维时默认加载天地图地形", base is not None, True)
+    if base is not None:
+        check("默认地形层在图层面板最底层",
+              list(win.store.layers)[0], base.id)
+        check("默认地形层默认可见", win.visible.get(base.id, False), True)
+        check("默认地形层是天地图地形服务",
+              "/ter_w/" in str((base.online or {}).get("url", "")), True)
+        n_layers = len(win.store.layers)
+        win._ensure_3d_terrain_base()
+        check("重复进入不重复添加地形底图", len(win.store.layers), n_layers)
+        win.map.fit_all()
+        b = win.map._view_lonlat_rect()
+        check("全图不被在线底图拉到全球",
+              (b[2] - b[0]) < 30 and (b[3] - b[1]) < 30, True)
+
     if app.platformName() in ("offscreen", "minimal"):
         # 没有 GL：必须自动退回二维，不能留下空白页 / 勾着按钮
         check("无 GL 时退回二维", win.map3d_active, False)
@@ -54,10 +86,16 @@ def main() -> int:
         check("控件上下文有效", bool(win.map3d and win.map3d.isValid()), True)
         check("场景已构建", bool(win.map3d and win.map3d.scene_model()), True)
         check("无 GL 错误", win.map3d.gl_error() if win.map3d else "?", "")
+        scene = win.map3d.scene_model() if win.map3d else None
+        check("三维贴图包含默认地形底图",
+              bool(base is not None and scene
+                   and base.id in scene.visible_ids), True)
         win.btn3d.click()
         QTest.qWait(100)
         check("退出三维", (win.map3d_active, win.map_stack.currentIndex()), (False, 0))
 
+    rasterview._render_online_layer = orig_rv
+    terrain3d._render_online_layer = orig_t3
     win.close()
     app.quit()
     print()

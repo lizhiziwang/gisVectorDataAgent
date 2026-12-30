@@ -33,7 +33,7 @@ from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath,
 from app.layer_style import geom_kind, resolve_vector_style
 from app.raster import read_window
 
-from .rasterview import _build_rgba
+from .rasterview import RasterViewPort, _build_rgba, _render_online_layer
 
 #: 纬度方向每度约多少米；经度方向要乘 cos(lat)
 M_PER_DEG_LAT = 110540.0
@@ -380,6 +380,84 @@ def _raster_qimage(layer, arr: np.ndarray) -> QImage | None:
     return img.copy()
 
 
+def _mercator_y(lat: float) -> float:
+    """WGS84 纬度 → Web Mercator 归一化行（0 = 北，1 = 南）。"""
+    lat = max(-85.05112878, min(85.05112878, float(lat)))
+    return 0.5 - math.log(
+        math.tan(math.pi / 4.0 + math.radians(lat) / 2.0)
+    ) / (2.0 * math.pi)
+
+
+def _mercator_to_plate(img: QImage, extent: tuple, w: int, h: int) -> QImage | None:
+    """把 Web Mercator 贴图在纬度方向重采样到等距经纬度网格。
+
+    三维地形网格的 y 轴是线性纬度（不是 Web Mercator 米），直接拉伸瓦片会让
+    中高纬度的地物和矢量/ DEM 错位；这里逐行做双线性重采样，x 方向保持线性。
+    """
+    if img is None or img.isNull() or w <= 0 or h <= 0:
+        return None
+    x0, y0, x1, y1 = (float(v) for v in extent)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    src = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    sw, sh = src.width(), src.height()
+    if sw != w or sh <= 0:
+        return None
+    lat = y1 - (np.arange(h, dtype=np.float64) + 0.5) / h * (y1 - y0)
+    my = np.array([_mercator_y(v) for v in lat], dtype=np.float64)
+    top = _mercator_y(y1)
+    bot = _mercator_y(y0)
+    if bot <= top:
+        return None
+    rows = (my - top) / (bot - top) * sh - 0.5
+    rows = np.clip(rows, 0.0, max(0.0, sh - 1.0))
+    r0 = np.floor(rows).astype(np.intp)
+    r1 = np.minimum(r0 + 1, sh - 1)
+    frac = (rows - r0).astype(np.float32)[:, None, None]
+    buf = src.constBits()
+    arr = np.frombuffer(buf, dtype=np.uint8).reshape(sh, src.bytesPerLine())
+    arr = arr[:, :sw * 4].reshape(sh, sw, 4)
+    dst = (arr[r0].astype(np.float32) * (1.0 - frac)
+           + arr[r1].astype(np.float32) * frac).clip(0, 255)
+    out = QImage(np.rint(dst).astype(np.uint8).tobytes(), w, h, w * 4,
+                 QImage.Format_ARGB32_Premultiplied)
+    return out.copy()
+
+
+def render_online_drape(lay, extent, w: int, h: int) -> QImage | None:
+    """在线图层 → 三维正射贴图：先出 Web Mercator 图，再重投影到经纬度网格。"""
+    online = getattr(lay, "online", None)
+    if not online:
+        return None
+    x0, y0, x1, y1 = (float(v) for v in extent)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    wx0 = max(0.0, min(1.0, (x0 + 180.0) / 360.0))
+    wx1 = max(0.0, min(1.0, (x1 + 180.0) / 360.0))
+    wy0 = max(0.0, min(1.0, _mercator_y(y1)))
+    wy1 = max(0.0, min(1.0, _mercator_y(y0)))
+    if wx1 <= wx0 or wy1 <= wy0:
+        return None
+    scale = w / (wx1 - wx0)
+    hm = max(1, int(round((wy1 - wy0) * scale)))
+    vp = RasterViewPort(extent=(x0, y0, x1, y1), width=w, height=hm,
+                        scale=scale, tx=-wx0 * scale, ty=-wy0 * scale,
+                        dpr=1.0, world=(wx0, wy0, wx1, wy1))
+    try:
+        img = _render_online_layer(lay, vp)
+    except Exception:  # noqa: BLE001
+        return None
+    if img is None or img.isNull():
+        return None
+    return _mercator_to_plate(img, (x0, y0, x1, y1), w, h)
+
+
+def _draw_online(p: QPainter, lay, extent, w: int, h: int) -> None:
+    img = render_online_drape(lay, extent, w, h)
+    if img is not None and not img.isNull():
+        p.drawImage(0, 0, img)
+
+
 def _overlap(a, b) -> bool:
     return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
 
@@ -589,14 +667,24 @@ def render_drape(layers, extent: tuple, long_side: int = DEFAULT_DRAPE_SIZE,
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing, False)
-    started = time.monotonic()
+    started = None
     try:
         for lay in layers:
             if exclude_id and str(getattr(lay, "id", "")) == str(exclude_id):
                 continue
+            # 在线底图不占矢量/本地栅格的预算：默认天地图地形可能要先联网取瓦片，
+            # 但这不能把本地矢量层挤出贴图。
+            if getattr(lay, "online", None):
+                try:
+                    _draw_online(p, lay, extent, w, h)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            if started is None:
+                started = time.monotonic()
             left = budget - (time.monotonic() - started)
             if left <= 0:
-                break
+                continue
             try:
                 if getattr(lay, "is_raster", False):
                     _draw_raster(p, lay, extent, w, h)
