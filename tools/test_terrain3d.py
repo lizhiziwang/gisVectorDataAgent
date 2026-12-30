@@ -65,6 +65,16 @@ def main() -> int:
     check("法线朝上", bool((verts[:, 5] > 0).all()), True)
     v2, _ = terrain.mesh(2.0)
     check("垂直夸张 2 倍", float(v2[:, 2].max() / verts[:, 2].max()), 2.0)
+    base = float(verts[:, 2].min()) - 10.0
+    skirt = terrain.skirt_mesh(1.0, base)
+    check("裙边顶点数", skirt.shape[0], 4 * (64 - 1) * 6)
+    check("裙边底边落到地面", float(skirt[:, 2].min()), base)
+    boundary = max(float(terrain.h[0, :].max()), float(terrain.h[-1, :].max()),
+                   float(terrain.h[:, 0].max()), float(terrain.h[:, -1].max()))
+    check("裙边顶部贴住地形", float(skirt[:, 2].max()), boundary)
+    check("裙边法线水平", bool(np.allclose(skirt[:, 5], 0.0)
+                               and np.any(skirt[:, 3] != 0)
+                               and np.any(skirt[:, 4] != 0)), True)
 
     print("[3] 场景与贴图")
     layers = [dem, img, roads]
@@ -94,6 +104,7 @@ def main() -> int:
                              terrain_grid=64, drape_long_side=256)
     check("平地场景", bool(scene_flat and not scene_flat.terrain.has_dem), True)
     check("平地 z 全为 0", float(np.max(np.abs(scene_flat.terrain.h))), 0.0)
+    check("平地不生成裙边", scene_flat.terrain.skirt_mesh(2.0, -1.0).shape[0], 0)
 
     print("[6] 回退范围")
     empty = build_scene([], {}, fallback_extent=(104.0, 30.5, 104.1, 30.6),

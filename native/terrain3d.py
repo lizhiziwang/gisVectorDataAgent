@@ -216,6 +216,53 @@ class Terrain:
         idx[..., 5] = c
         return verts, idx.reshape(-1)
 
+    def skirt_mesh(self, exaggeration: float = 1.0,
+                   base_z: float | None = None) -> np.ndarray:
+        """地形四周的垂直「裙边」：从边界高程落到地面，避免地形像悬空的布。
+
+        返回和 `mesh()` 一样的 9 float 顶点布局，渲染层用无高程、无贴图的
+        地面分支去画它。没有 DEM 的平地不生成，免得在二维回退视野里多出一圈边。
+        """
+        if not self.has_dem:
+            return np.empty((0, 9), dtype=np.float32)
+        ex = max(0.05, float(exaggeration))
+        z = self.h * ex
+        if base_z is None:
+            base_z = float(z.min()) - max(1.0, self.radius * 0.002)
+        base_z = float(base_z)
+
+        def edge(px, py, ph, normal):
+            n = len(px)
+            if n < 2:
+                return None
+            m = n - 1
+            top0 = np.column_stack([px[:-1], py[:-1], ph[:-1]])
+            top1 = np.column_stack([px[1:], py[1:], ph[1:]])
+            base0 = np.column_stack([px[:-1], py[:-1],
+                                     np.full(m, base_z, dtype=np.float64)])
+            base1 = np.column_stack([px[1:], py[1:],
+                                     np.full(m, base_z, dtype=np.float64)])
+            pos = np.stack([top0, base0, top1, top1, base0, base1],
+                           axis=1).reshape(-1, 3)
+            verts = np.zeros((pos.shape[0], 9), dtype=np.float32)
+            verts[:, 0:3] = pos
+            verts[:, 3:6] = np.asarray(normal, dtype=np.float32)
+            return verts
+
+        xs, ys, z = self.x, self.y, self.h * ex
+        parts = [
+            edge(xs, np.full_like(xs, ys[0]), z[0, :], (0.0, -1.0, 0.0)),
+            edge(np.full_like(ys, xs[-1]), ys, z[:, -1], (1.0, 0.0, 0.0)),
+            edge(xs[::-1], np.full_like(xs, ys[-1]), z[-1, ::-1],
+                 (0.0, 1.0, 0.0)),
+            edge(np.full_like(ys, xs[0]), ys[::-1], z[::-1, 0],
+                 (-1.0, 0.0, 0.0)),
+        ]
+        parts = [p for p in parts if p is not None]
+        if not parts:
+            return np.empty((0, 9), dtype=np.float32)
+        return np.concatenate(parts, axis=0)
+
 
 def _flat_terrain(extent: tuple, n: int = 128) -> Terrain:
     xs, ys = _local_axes(extent, n, n)

@@ -509,9 +509,10 @@ class Map3DView(QOpenGLWidget):
         self._mesh_dirty = False
 
     def _upload_ground(self) -> None:
-        """铺一块比地形大很多的地面，避免地形像一块悬空板子。
+        """铺一块比地形大很多的地面，并给地形边界补一圈落到地面的垂直裙边。
 
         这块面只用来接住视线和雾；颜色走地形着色器里「无 DEM 无贴图」的分支。
+        裙边用同一分支，地形就不会像一块悬空的布。
         """
         model = self._model
         if model is None:
@@ -528,7 +529,11 @@ class Map3DView(QOpenGLWidget):
             -r, -r, z, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
              r,  r, z, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
             -r,  r, z, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0,
-        ], dtype=np.float32)
+        ], dtype=np.float32).reshape(-1, 9)
+        # 地形四周落到这块地面上的裙边；否则高差处的边界会悬在空中。
+        skirt = t.skirt_mesh(self._exag, z)
+        if skirt.size:
+            quad = np.vstack([quad, skirt]).astype(np.float32)
         self._ground_vbo.bind()
         self._ground_vbo.allocate(quad.tobytes(), quad.nbytes)
         self._ground_vao.bind()

@@ -62,6 +62,10 @@ def main() -> int:
     view.rebuild()
     QTest.qWait(300)
     check("场景模型已构建", view.scene_model() is not None, True)
+    model = view.scene_model()
+    if model is not None:
+        want_ground = 6 + model.terrain.skirt_mesh(view.vertical_exaggeration()).shape[0]
+        check("地面+裙边顶点数", view._ground_count, want_ground)
     check("无着色器/GL 错误", view.gl_error(), "")
     check("垂直夸张默认 2x", view.vertical_exaggeration(), 2.0)
 

@@ -694,17 +694,18 @@ shapely.from_wkb → pyproj 转 WGS84 → vectorstream.paint_stream_layer 边拉
 
 三维和二维是**两条独立的渲染路径**，共用图层对象，不共用画布：
 
-- `Map3DView` 是 `QOpenGLWidget`，首次点 `3D` 才创建，没 OpenGL 时通过 `glFailed`
-  退回二维并提示；二维的 `MapView` 和它的渲染线程完全不受影响。
+- `Map3DView` 是 `QOpenGLWidget`，首次点 `3D` 才创建；没 OpenGL 或上下文创建失败时
+  （`glFailed` + 延迟 `isValid()` 检查）退回二维并提示，二维的 `MapView` 和它的渲染
+  线程完全不受影响。
 - `terrain3d.py` 不 import OpenGL：`build_scene(layers, visible, fallback_extent)` 负责
-  挑 DEM、建 256×256 网格、把可见栅格/矢量画成 1024 级 `QImage` 贴图。这样这层可以在
-  `QT_QPA_PLATFORM=offscreen` 下做回归（`tools/test_terrain3d.py`），GL 只负责上传和画。
+  挑 DEM、建 256×256 网格、把可见栅格/矢量画成长边 1024 像素的 `QImage` 贴图。这样这层
+  可以在 `QT_QPA_PLATFORM=offscreen` 下做回归（`tools/test_terrain3d.py`），GL 只负责上传和画。
 - 网格顶点 = 位置(3) + 法线(3) + UV(2) + 归一化高程(1)，9 个 float；三角形在 CPU 侧
   展开后用 `glDrawArrays` 画（PySide6 6.12 的 `glDrawElements` / `setUniformValue`
   float 重载都有问题，代码里对 float/int uniform 统一走 `glUniform1f/1i`）。
 - 着色器：地形走高程色带 + 影像贴图的 mix、半球环境光 + 太阳漫反射、指数雾；天空是
-  一个全屏三角形，地平线上下分别做渐变。另铺一块 22 倍半径的地面接住视线，避免地形
-  悬空。
+  一个全屏三角形，地平线上下分别做渐变。另铺一块 22 倍半径的地面接住视线；地形四周
+  再用 `Terrain.skirt_mesh()` 生成落到地面的垂直裙边，高差处也不会像一块悬空的布。
 - 相机是轨道式：`target / yaw / pitch / distance`，透视矩阵在 `paintGL` 里算。左键平移、
   右键旋转、滚轮缩放、双击复位，向上对齐 ArcGIS Pro 的 Scene 操作习惯。
 - 贴图只覆盖 DEM 范围；DEM 自己不作为贴图源重复叠一遍。当前没有做异步构建、阴影贴图、
