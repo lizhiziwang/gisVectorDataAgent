@@ -414,6 +414,10 @@ class Map3DView(QOpenGLWidget):
     def _distance_limits(self) -> tuple[float, float]:
         if self._is_globe():
             return (max(1.0, float(self._model.globe.radius)) * 1.02, 5.0e7)
+        if (self._globe_view and self._model is not None
+                and self._model.globe is not None):
+            # 看全球时不要用滚轮钻进地球内部；要贴近局部贴图请先“重置视角”。
+            return (max(1.0, float(self._model.globe.radius)) * 1.02, 5.0e7)
         return (10.0, 5.0e7)
 
     def _clamp_distance(self) -> None:

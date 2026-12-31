@@ -198,6 +198,11 @@ def main() -> int:
             check("看全球对准球心",
                   bool(hm and abs(gcam["target"][2] + hm.globe.radius) < 1.0),
                   True)
+            for _ in range(100):
+                globe_view.zoom_by(1.0)
+            check("看全球缩近不会钻进球体",
+                  bool(hm and globe_view.camera_state()["distance"]
+                       >= hm.globe.radius * 1.02 - 1e-3), True)
             check("看全球无 GL 错误", globe_view.gl_error(), "")
             globe_view.reset_view()
             QTest.qWait(80)
