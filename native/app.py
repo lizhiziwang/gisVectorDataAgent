@@ -1480,7 +1480,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(1)
         for label, icon_name, tip, action in (
             ("添加数据", "add", "导入本地数据或在线地图", lambda: self.open_import_dialog()),
-            ("全图", "fit", "缩放至全部图层", lambda: self.map.fit_all()),
+            ("全图", "fit", "缩放至全部图层", lambda: self._map_fit()),
             ("编辑要素", "edit", "绘制或编辑当前矢量图层", lambda: self.digitizer.toggle()),
             ("撤销", "undo", "撤销上一步操作", self.undo),
             ("重做", "redo", "重做上一步操作", self.redo),
@@ -1896,7 +1896,9 @@ class MainWindow(QMainWindow):
 
     def _map_fit(self) -> None:
         if self.map3d_active and self.map3d is not None:
-            self.map3d.reset_view()
+            # 三维下的“全图”应该回到能看到整个地球/球面的视角，
+            # 而不是把隐藏的二维视图缩放一遍，看起来像按钮没反应。
+            self.map3d.fit_global_view()
         else:
             self.map.fit_all()
 

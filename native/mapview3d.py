@@ -249,6 +249,7 @@ class Map3DView(QOpenGLWidget):
         self._sun_az = 135.0
         self._sun_alt = 42.0
         self._fitted = False
+        self._globe_view = False
         self._camera_extent = None
         self._camera_globe = False
 
@@ -284,6 +285,16 @@ class Map3DView(QOpenGLWidget):
         self._rebuild_timer.setSingleShot(True)
         self._rebuild_timer.setInterval(60)
         self._rebuild_timer.timeout.connect(self.rebuild)
+
+        # 绘制看门狗：如果视图已经显示、场景也建好了，却迟迟没有进
+        # paintGL（某些驱动/远程桌面下面板切换后会丢一帧），主动补一次
+        # update；再不行就退出三维，避免一直停在二维残影上。
+        self._paint_count = 0
+        self._paint_seen = 0
+        self._paint_stall = 0
+        self._paint_watch = QTimer(self)
+        self._paint_watch.setInterval(700)
+        self._paint_watch.timeout.connect(self._watch_paint)
 
         self._build_hud()
         self.setStatusTip("左键平移 · 右键旋转 · 滚轮缩放 · 双击复位")
@@ -340,7 +351,37 @@ class Map3DView(QOpenGLWidget):
 
     def reset_view(self) -> None:
         self._fitted = False
+        self._globe_view = False
         self._fit_if_needed(force=True)
+        self._update_hud_values()
+        self.update()
+        self.viewChanged.emit()
+
+    def fit_global_view(self) -> None:
+        """把相机拉到能看到整个球体的位置。
+
+        纯球体模式和原来的重置一致；「球体 + 局部高清贴图」模式下
+        重置只回到局部贴图，所以另外给一个能直接看到地球的入口，
+        避免用户放大后只能对着局部平面找不到球体。
+        """
+        if self._model is None:
+            return
+        globe = self._model.globe
+        if globe is None:
+            self.reset_view()
+            return
+        if self._is_globe():
+            self._fit_if_needed(force=True)
+        else:
+            # 球体底图已经旋转成“局部中心在 +Z、北向在 +Y”，
+            # 所以从 +Z 轴俯视、对准球心，局部贴图就落在球面正中。
+            self._target = QVector3D(0.0, 0.0, -float(globe.radius))
+            self._yaw = 0.0
+            self._pitch = 89.0
+            self._distance = (float(globe.radius)
+                              / math.sin(math.radians(self._fov * 0.5)) * 1.12)
+            self._globe_view = True
+            self._fitted = True
         self._update_hud_values()
         self.update()
         self.viewChanged.emit()
@@ -437,6 +478,9 @@ class Map3DView(QOpenGLWidget):
             self.statusMessage.emit(f"三维场景：地形「{dem}」 · 相机已就绪")
         self.sceneBuilt.emit(scene)
         self.update()
+        # 场景重建可能发生在一次耗时的二维操作之后；强制同步绘制一帧，
+        # 确保切回三维时不会把上一帧二维地图当成三维背景留着。
+        self.repaint()
 
     def _set_loading(self, on: bool, text: str = "") -> None:
         if not hasattr(self, "_loading"):
@@ -464,6 +508,8 @@ class Map3DView(QOpenGLWidget):
     def _fit_if_needed(self, force: bool = False) -> None:
         if self._model is None:
             return
+        if force:
+            self._globe_view = False
         if self._is_globe():
             if not force and self._fitted:
                 return
@@ -484,7 +530,10 @@ class Map3DView(QOpenGLWidget):
             self._fitted = True
             return
         if not force and self._fitted:
-            # 垂直夸张变了：目标高度要跟着调整，否则山体会跑出视野中心
+            # 垂直夸张变了：目标高度要跟着调整，否则山体会跑出视野中心。
+            # 但“看全球”时相机目标是球心，不能被拉回局部地表。
+            if self._globe_view:
+                return
             t = self._model.terrain
             self._target.setZ(0.5 * (t.zmin + t.zmax) * self._exag)
             return
@@ -713,6 +762,7 @@ class Map3DView(QOpenGLWidget):
         gl = self._gl_fns
         if gl is None:
             return
+        self._paint_count += 1
         try:
             if self._model is not None and self._mesh_dirty:
                 self._upload_mesh()
@@ -901,8 +951,38 @@ class Map3DView(QOpenGLWidget):
     # ------------------------------------------------------------------ 边框
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
+        self._paint_seen = self._paint_count
+        self._paint_stall = 0
+        self._paint_watch.start()
         if self._dirty:
             QTimer.singleShot(0, self.rebuild)
+
+    def hideEvent(self, e):  # noqa: N802
+        self._paint_watch.stop()
+        super().hideEvent(e)
+
+    def _watch_paint(self) -> None:
+        if not self.isVisible():
+            return
+        # 最小化/切到别的窗口时 Qt 本来就不会继续送绘制事件，这不是故障。
+        if self.window() is None or not self.window().isActiveWindow():
+            self._paint_seen = self._paint_count
+            self._paint_stall = 0
+            return
+        if self._model is None or self._loading.isVisible():
+            self._paint_seen = self._paint_count
+            self._paint_stall = 0
+            return
+        if self._paint_count != self._paint_seen:
+            self._paint_seen = self._paint_count
+            self._paint_stall = 0
+            return
+        self._paint_stall += 1
+        if self._paint_stall == 2:
+            self.update()
+        elif self._paint_stall >= 4:
+            self._paint_stall = 0
+            self.glFailed.emit("三维视图长时间未完成绘制")
 
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
@@ -1011,7 +1091,19 @@ class Map3DView(QOpenGLWidget):
         btn.setObjectName("scene3dReset")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(self.reset_view)
-        vl.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
+        globe_btn = QPushButton("看全球")
+        globe_btn.setObjectName("scene3dReset")
+        globe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        globe_btn.setToolTip("把相机拉到能看到整个地球的位置")
+        globe_btn.clicked.connect(self.fit_global_view)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(btn)
+        row.addWidget(globe_btn)
+        row.addStretch(1)
+        vl.addLayout(row)
+        self._globe_btn = globe_btn
 
         self._loading = QLabel("", self)
         self._loading.setObjectName("scene3dLoading")
@@ -1047,6 +1139,11 @@ class Map3DView(QOpenGLWidget):
             else:
                 self._sub.setText("高程源："
                                   + (self._model.dem_name or "未检测到 DEM（平地）"))
+        # 纯球体时“重置视角”本身就会回到全球；只有球面局部贴图模式
+        # 才需要额外的“看全球”，否则用户很容易在放大后找不到球体。
+        self._globe_btn.setVisible(
+            self._model is not None and self._model.globe is not None
+            and self._model.local_patch)
 
     def _place_hud(self):
         if not hasattr(self, "_hud"):

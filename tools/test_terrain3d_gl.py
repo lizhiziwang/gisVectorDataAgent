@@ -187,6 +187,23 @@ def main() -> int:
                 himg.save(str(ROOT / "tmp" / "test3d_hybrid_gl.png"))
             check("球体 + 局部贴图重置无错误",
                   (globe_view.reset_view(), globe_view.gl_error())[1], "")
+            check("混合模式提供「看全球」按钮",
+                  globe_view._globe_btn.isVisible(), True)
+            local_dist = globe_view.camera_state()["distance"]
+            globe_view.fit_global_view()
+            QTest.qWait(100)
+            gcam = globe_view.camera_state()
+            check("看全球把相机拉到球体",
+                  gcam["distance"] > local_dist * 3.0, True)
+            check("看全球对准球心",
+                  bool(hm and abs(gcam["target"][2] + hm.globe.radius) < 1.0),
+                  True)
+            check("看全球无 GL 错误", globe_view.gl_error(), "")
+            globe_view.reset_view()
+            QTest.qWait(80)
+            check("看全球后重置回局部",
+                  abs(globe_view.camera_state()["distance"] - local_dist) < 1e-3,
+                  True)
 
             # 有 DEM 时同样保持球体，局部贴图换成带真实起伏的 DEM 网格。
             globe_view.set_layers([base, dem, img, roads],
