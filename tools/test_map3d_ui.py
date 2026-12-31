@@ -5,6 +5,7 @@
 """
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -92,9 +93,21 @@ def main() -> int:
         check("进入三维", win.map3d_active, True)
         check("当前是三维页", win.map_stack.currentIndex(), 1)
         check("控件上下文有效", bool(win.map3d and win.map3d.isValid()), True)
-        check("场景已构建", bool(win.map3d and win.map3d.scene_model()), True)
+        # 主程序的三维场景在后台构建，并且先出本地场景、再补在线底图；
+        # 这里等完整场景（含默认天地图底图），不能拿固定 700ms 卡时序。
+        scene = None
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            QTest.qWait(50)
+            # QTest.qWait 在部分 PySide6 版本里会长时间占着 GIL，后台线程几乎
+            # 拿不到时间片；让出 GIL 给三维后台构建线程。
+            time.sleep(0.02)
+            scene = win.map3d.scene_model() if win.map3d else None
+            if (scene is not None and base is not None
+                    and base.id in scene.visible_ids):
+                break
+        check("场景已构建", bool(scene is not None), True)
         check("无 GL 错误", win.map3d.gl_error() if win.map3d else "?", "")
-        scene = win.map3d.scene_model() if win.map3d else None
         check("三维贴图包含默认地形底图",
               bool(base is not None and scene
                    and base.id in scene.visible_ids), True)

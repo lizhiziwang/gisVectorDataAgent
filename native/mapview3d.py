@@ -22,6 +22,8 @@
 from __future__ import annotations
 
 import math
+import queue
+import threading
 
 import numpy as np
 
@@ -280,11 +282,19 @@ class Map3DView(QOpenGLWidget):
         self._last_pos = QPointF()
         self._drag_moved = 0
 
-        # 场景重建防抖：拖样式/切显隐时不要每一层各重建一次
+        # 场景重建防抖：拖样式/切显隐时不要每一层各重建一次。
+        # 主程序里打开异步构建：在线底图/大矢量建场景可能要数秒，
+        # 放在后台线程里做，拖拽、滚轮、窗口重绘始终由界面线程响应。
+        self._async_build = False
+        self._build_gen = 0
+        self._build_queue: queue.Queue | None = None
+        self._build_poll = QTimer(self)
+        self._build_poll.setInterval(80)
+        self._build_poll.timeout.connect(self._poll_build)
         self._rebuild_timer = QTimer(self)
         self._rebuild_timer.setSingleShot(True)
         self._rebuild_timer.setInterval(60)
-        self._rebuild_timer.timeout.connect(self.rebuild)
+        self._rebuild_timer.timeout.connect(self._rebuild_dispatch)
 
         # 绘制看门狗：如果视图已经显示、场景也建好了，却迟迟没有进
         # paintGL（某些驱动/远程桌面下面板切换后会丢一帧），主动补一次
@@ -332,21 +342,32 @@ class Map3DView(QOpenGLWidget):
         self._mesh_dirty = True
         self._update_hud_values()
         self._fit_if_needed()
-        self.update()
+        self._repaint_now()
         self.viewChanged.emit()
 
     def set_sun(self, azimuth: float, altitude: float) -> None:
         self._sun_az = float(azimuth) % 360.0
         self._sun_alt = max(2.0, min(88.0, float(altitude)))
         self._update_hud_values()
-        self.update()
+        self._repaint_now()
         self.viewChanged.emit()
+
+    def _repaint_now(self) -> None:
+        """交互操作直接同步重绘一帧，不依赖 update() 事件是否被及时调度。
+
+        某些 Windows 驱动/远程桌面下，QOpenGLWidget 的 update() 会被合并或
+        延迟，表现为拖拽、滚轮后画面不动；相机其实已经变了。这里 update()
+        保证状态脏标记，再 repaint() 强制立刻出图。
+        """
+        self.update()
+        if self.isVisible():
+            self.repaint()
 
     def zoom_by(self, dz: float) -> None:
         """按钮/键盘缩放：dz>0 拉近，和 MapView.zoom_by 的符号一致。"""
         self._distance = self._distance * (0.88 ** float(dz))
         self._clamp_distance()
-        self.update()
+        self._repaint_now()
         self.viewChanged.emit()
 
     def reset_view(self) -> None:
@@ -354,7 +375,7 @@ class Map3DView(QOpenGLWidget):
         self._globe_view = False
         self._fit_if_needed(force=True)
         self._update_hud_values()
-        self.update()
+        self._repaint_now()
         self.viewChanged.emit()
 
     def fit_global_view(self) -> None:
@@ -383,7 +404,7 @@ class Map3DView(QOpenGLWidget):
             self._globe_view = True
             self._fitted = True
         self._update_hud_values()
-        self.update()
+        self._repaint_now()
         self.viewChanged.emit()
 
     def vertical_exaggeration(self) -> float:
@@ -428,19 +449,122 @@ class Map3DView(QOpenGLWidget):
     def _schedule_rebuild(self) -> None:
         self._rebuild_timer.start()
 
+    def _rebuild_dispatch(self) -> None:
+        """主程序走后台构建；测试/直接调用 rebuild 仍保持同步语义。"""
+        if self._async_build:
+            self.rebuild_async()
+        else:
+            self.rebuild()
+
+    def rebuild_async(self) -> None:
+        """在后台线程构建场景，界面线程继续响应拖拽/滚轮/重绘。
+
+        在线底图取瓦片、大矢量抽稀都可能耗时数秒，以前全部在界面线程里同步
+        做，窗口事件被卡住，表现为“拖拽缩放三维地图不动”。有在线底图时先
+        构建不含在线底图的本地场景并立刻显示，再在后台补在线底图；构建结果
+        通过队列回到界面线程再上传纹理，旧场景在构建期间继续可操作。
+        """
+        if not self.isVisible() and self._model is None:
+            self._dirty = True
+            return
+        self._dirty = False
+        self._build_gen += 1
+        gen = self._build_gen
+        layers = list(self._layers)
+        visible = dict(self._visible)
+        fallback = self._fallback_extent
+        has_online = any(
+            getattr(l, "online", None) and visible.get(getattr(l, "id", ""), True)
+            for l in layers)
+        work_queue: queue.Queue = queue.Queue()
+        self._build_queue = work_queue
+        self._set_loading(True, "正在构建三维场景…")
+        # 首次进入时先放一个空球体占位，构建期间拖拽/滚轮立刻能看到球体在转，
+        # 不会停在空白或上一帧二维地图上；本地场景/在线底图随后替换。
+        if has_online and self._model is None and self._fallback_extent is not None:
+            try:
+                placeholder = build_scene(
+                    [], {}, fallback_extent=self._fallback_extent,
+                    include_online=False)
+            except Exception:  # noqa: BLE001
+                placeholder = None
+            if placeholder is not None:
+                self._apply_scene(placeholder)
+                if self._model is not None:
+                    self._set_loading(True, "正在构建三维场景…")
+                    self.statusMessage.emit("三维场景：正在准备本地场景…")
+        self._build_poll.start()
+
+        def work() -> None:
+            phases = (False, True) if has_online else (True,)
+            for index, include_online in enumerate(phases):
+                last = index == len(phases) - 1
+                try:
+                    scene = build_scene(layers, visible, fallback_extent=fallback,
+                                        include_online=include_online)
+                    work_queue.put((gen, scene, None, last))
+                except Exception as e:  # noqa: BLE001  三维失败不能拖垮主界面
+                    work_queue.put((gen, None, str(e), last))
+
+        threading.Thread(target=work, name="dsh-3d-build", daemon=True).start()
+
+    def _poll_build(self) -> None:
+        q = self._build_queue
+        if q is None:
+            self._build_poll.stop()
+            return
+        finished = False
+        while True:
+            try:
+                gen, scene, error, last = q.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._build_gen:
+                self._build_poll.stop()
+                self._build_queue = None
+                return
+            if last:
+                finished = True
+                self._set_loading(False)
+                if scene is None and error and self._model is not None:
+                    # 本地场景已经显示出来了，只是在线底图这一阶段失败：
+                    # 保留本地三维，不要把已有画面清空。
+                    self.statusMessage.emit(f"三维场景在线底图加载失败：{error}")
+                else:
+                    self._apply_scene(scene, error)
+            else:
+                self._set_loading(True, "正在加载在线底图…")
+                self._apply_scene(scene, error)
+                if self._model is not None:
+                    self.statusMessage.emit(
+                        "三维场景：本地场景已显示 · 在线底图加载中…")
+            if finished:
+                break
+        if finished:
+            self._build_poll.stop()
+            self._build_queue = None
+
     def rebuild(self) -> None:
+        # 同步重建会让之前排队的异步结果失效。
+        self._build_gen += 1
+        self._build_poll.stop()
+        self._build_queue = None
         if not self.isVisible() and self._model is None:
             self._dirty = True
             return
         self._dirty = False
         self._set_loading(True, "正在构建三维场景…")
+        error = None
         try:
             scene = build_scene(self._layers, self._visible,
                                 fallback_extent=self._fallback_extent)
         except Exception as e:  # noqa: BLE001  三维失败不能拖垮主界面
             scene = None
-            self.statusMessage.emit(f"三维场景构建失败：{e}")
+            error = str(e)
         self._set_loading(False)
+        self._apply_scene(scene, error)
+
+    def _apply_scene(self, scene, error: str | None = None) -> None:
         if scene is None:
             self._model = None
             self._index_count = 0
@@ -450,8 +574,11 @@ class Map3DView(QOpenGLWidget):
             self._sub.setText("高程源：—")
             self._hint.setText("左键平移 · 右键旋转 · 滚轮缩放 · 双击复位")
             self._exag_slider.setEnabled(True)
-            self.statusMessage.emit("三维场景：没有可显示的图层")
-            self.update()
+            if error:
+                self.statusMessage.emit(f"三维场景构建失败：{error}")
+            else:
+                self.statusMessage.emit("三维场景：没有可显示的图层")
+            self._repaint_now()
             return
         old_extent = self._camera_extent
         old_globe = self._camera_globe
@@ -481,10 +608,9 @@ class Map3DView(QOpenGLWidget):
             self._exag_slider.setEnabled(True)
             self.statusMessage.emit(f"三维场景：地形「{dem}」 · 相机已就绪")
         self.sceneBuilt.emit(scene)
-        self.update()
         # 场景重建可能发生在一次耗时的二维操作之后；强制同步绘制一帧，
         # 确保切回三维时不会把上一帧二维地图当成三维背景留着。
-        self.repaint()
+        self._repaint_now()
 
     def _set_loading(self, on: bool, text: str = "") -> None:
         if not hasattr(self, "_loading"):
@@ -902,7 +1028,7 @@ class Map3DView(QOpenGLWidget):
             self._yaw -= dx * 0.28
             lo, hi = self._pitch_limits()
             self._pitch = max(lo, min(hi, self._pitch + dy * 0.22))
-        self.update()
+        self._repaint_now()
         e.accept()
 
     def mouseReleaseEvent(self, e):  # noqa: N802
@@ -917,7 +1043,7 @@ class Map3DView(QOpenGLWidget):
         steps = e.angleDelta().y() / 120.0
         self._distance = self._distance * (0.88 ** steps)
         self._clamp_distance()
-        self.update()
+        self._repaint_now()
         self.viewChanged.emit()
         e.accept()
 
@@ -927,26 +1053,26 @@ class Map3DView(QOpenGLWidget):
             self.reset_view()
         elif key in (Qt.Key.Key_Left, Qt.Key.Key_A):
             self._yaw -= 4.0
-            self.update()
+            self._repaint_now()
         elif key in (Qt.Key.Key_Right, Qt.Key.Key_D):
             self._yaw += 4.0
-            self.update()
+            self._repaint_now()
         elif key in (Qt.Key.Key_Up, Qt.Key.Key_W):
             _lo, hi = self._pitch_limits()
             self._pitch = min(hi, self._pitch + 3.0)
-            self.update()
+            self._repaint_now()
         elif key in (Qt.Key.Key_Down, Qt.Key.Key_S):
             lo, hi = self._pitch_limits()
             self._pitch = max(lo, self._pitch - 3.0)
-            self.update()
+            self._repaint_now()
         elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
             self._distance *= 0.88
             self._clamp_distance()
-            self.update()
+            self._repaint_now()
         elif key == Qt.Key.Key_Minus:
             self._distance *= 1.14
             self._clamp_distance()
-            self.update()
+            self._repaint_now()
         else:
             super().keyPressEvent(e)
             return
@@ -959,7 +1085,9 @@ class Map3DView(QOpenGLWidget):
         self._paint_stall = 0
         self._paint_watch.start()
         if self._dirty:
-            QTimer.singleShot(0, self.rebuild)
+            QTimer.singleShot(0, self._rebuild_dispatch)
+        else:
+            self._repaint_now()
 
     def hideEvent(self, e):  # noqa: N802
         self._paint_watch.stop()
@@ -983,7 +1111,7 @@ class Map3DView(QOpenGLWidget):
             return
         self._paint_stall += 1
         if self._paint_stall == 2:
-            self.update()
+            self._repaint_now()
         elif self._paint_stall >= 4:
             self._paint_stall = 0
             self.glFailed.emit("三维视图长时间未完成绘制")

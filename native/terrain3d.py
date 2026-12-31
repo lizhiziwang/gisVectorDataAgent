@@ -871,7 +871,8 @@ def build_scene(layers, visible: dict | None = None,
                 fallback_extent: tuple | None = None,
                 terrain_grid: int = DEFAULT_TERRAIN_GRID,
                 drape_long_side: int = DEFAULT_DRAPE_SIZE,
-                vector_budget: float = DEFAULT_VECTOR_BUDGET) -> SceneModel | None:
+                vector_budget: float = DEFAULT_VECTOR_BUDGET,
+                include_online: bool = True) -> SceneModel | None:
     """根据可见图层构建三维场景。
 
     · 有 DEM：局部地形起伏 + 其余可见图层作为贴图；如果还有在线底图，则
@@ -880,12 +881,18 @@ def build_scene(layers, visible: dict | None = None,
     · 没有 DEM 但有本地矢量/栅格：同样把局部高清贴图贴到在线底图球面上；
       没有在线底图时退回局部平地；
     · 什么都没有：空球体或 None。
+
+    `include_online=False` 时先跳过在线底图（包括全球底图和局部在线底图），
+    用于主程序的两阶段构建：先把本地地形/矢量显示出来，在线底图在后台
+    第二阶段补上，避免等天地图瓦片时三维视图一直空着。
     """
     visible = dict(visible or {})
     vis = [l for l in (layers or []) if visible.get(getattr(l, "id", ""), True)]
+    online_layers = [l for l in vis if getattr(l, "online", None)]
+    if not include_online:
+        vis = [l for l in vis if not getattr(l, "online", None)]
     dem = pick_dem_layer(vis)
     local_layers = [l for l in vis if not getattr(l, "online", None)]
-    online_layers = [l for l in vis if getattr(l, "online", None)]
     pure_globe = dem is None and not local_layers
     extent = None
     if dem is not None:
@@ -916,13 +923,17 @@ def build_scene(layers, visible: dict | None = None,
         # 球面贴图严格 2:1（等距经纬度）。全球视图只需要 z=2 的 16 张瓦片；
         # 再往上取 64 张既慢又容易被天地图限速。1280×640 的贴图在 1080p
         # 的球体上已经够用，且严格保持 2:1。
-        try:
-            drape, ds = render_drape(vis, (-180.0, -90.0, 180.0, 90.0),
-                                     long_side=gw, exclude_id=None,
-                                     budget=vector_budget, size=(gw, gh))
-        except Exception:  # noqa: BLE001
+        if not include_online:
             drape, ds = None, (0, 0)
-        globe_drape = drape
+            globe_drape = None
+        else:
+            try:
+                drape, ds = render_drape(vis, (-180.0, -90.0, 180.0, 90.0),
+                                         long_side=gw, exclude_id=None,
+                                         budget=vector_budget, size=(gw, gh))
+            except Exception:  # noqa: BLE001
+                drape, ds = None, (0, 0)
+            globe_drape = drape
     else:
         try:
             drape, ds = render_drape(vis, terrain.extent, drape_long_side,
@@ -932,13 +943,14 @@ def build_scene(layers, visible: dict | None = None,
             drape, ds = None, (0, 0)
         if online_layers:
             globe = Globe(radius=DEFAULT_GLOBE_RADIUS)
-            try:
-                globe_drape, _ = render_drape(
-                    online_layers, (-180.0, -90.0, 180.0, 90.0),
-                    long_side=gw, exclude_id=None,
-                    budget=vector_budget, size=(gw, gh))
-            except Exception:  # noqa: BLE001
-                globe_drape = None
+            if include_online:
+                try:
+                    globe_drape, _ = render_drape(
+                        online_layers, (-180.0, -90.0, 180.0, 90.0),
+                        long_side=gw, exclude_id=None,
+                        budget=vector_budget, size=(gw, gh))
+                except Exception:  # noqa: BLE001
+                    globe_drape = None
     if drape is not None and drape.isNull():
         drape = None
     if globe_drape is not None and globe_drape.isNull():

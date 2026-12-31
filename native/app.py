@@ -1914,6 +1914,8 @@ class MainWindow(QMainWindow):
             return False
         view.statusMessage.connect(self.set_status)
         view.glFailed.connect(self._on_3d_failed)
+        # 主程序的场景构建放到后台线程，保证拖拽/缩放时刻响应。
+        view._async_build = True
         self.map_stack.addWidget(view)
         self.map3d = view
         self.task_notice.raise_()
@@ -1989,6 +1991,9 @@ class MainWindow(QMainWindow):
         self.compare_btn.setEnabled(False)
         self.map_info.hide()
         self.map_stack.setCurrentWidget(view)
+        # 确认三维页在栈的最上层（下面可能还有旧的二维页/浮层），避免
+        # 鼠标事件落在被遮住的二维地图上。
+        view.raise_()
         self.task_notice.raise_()
         view.setFocus()
         if view.gl_error():

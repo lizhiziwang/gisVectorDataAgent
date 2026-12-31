@@ -164,6 +164,30 @@ def main() -> int:
               bool(scene_local.globe_drape)
               and scene_local.globe_drape.width()
               == scene_local.globe_drape.height() * 2, True)
+
+        # 两阶段构建：先出的本地场景不等在线瓦片，但球体/局部要素必须具备；
+        # 在线底图由第二阶段补上，不能因为天地图超时把三维首帧一直卡住。
+        scene_quick = build_scene([base, roads], {"base": True, "roads": True},
+                                  fallback_extent=(103.0, 29.0, 119.0, 31.0),
+                                  terrain_grid=32, drape_long_side=128,
+                                  vector_budget=1.0,
+                                  include_online=False)
+        check("两阶段首帧先把本地要素贴到球体",
+              scene_quick is not None and scene_quick.globe is not None
+              and scene_quick.local_patch, True)
+        check("两阶段首帧不等在线全球底图",
+              scene_quick.globe_drape is None, True)
+        check("两阶段首帧本地贴图已生成",
+              bool(scene_quick.drape), True)
+        scene_pure_quick = build_scene(
+            [base], {"base": True},
+            fallback_extent=(103.0, 29.0, 119.0, 31.0),
+            terrain_grid=32, drape_long_side=128, vector_budget=0.1,
+            include_online=False)
+        check("纯球体首帧也不等在线底图",
+              scene_pure_quick is not None
+              and scene_pure_quick.globe is not None
+              and scene_pure_quick.globe_drape is None, True)
         pv, pi = scene_local.terrain.globe_mesh(
             scene_local.globe.radius, scene_local.terrain.extent, 1.0, 60.0)
         center = scene_local.terrain.extent
